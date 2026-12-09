@@ -1811,14 +1811,8 @@ def switch_model(
         fail = step(st)
         if fail is not None:
             return fail
-    result = _build_switch_result(st)
-    from agent.model_selection_context import validate_model_selection
-    try:
-        validate_model_selection(result, st.custom_providers)
-    except ValueError as exc:
-        return st.fail(str(exc), new_model=st.new_model, target_provider=st.target_provider,
-                       provider_label=st.provider_label)
-    return result
+    from agent.model_selection_context import admit_switch_result
+    return admit_switch_result(st, _build_switch_result(st))
 
 
 def model_selection_config_updates(result: ModelSwitchResult, current_model_cfg: Any, alias_credential: Optional[dict] = None) -> dict[str, Any]:

@@ -60,6 +60,16 @@ def validate_model_selection(result, custom_providers=None):
     validate_resolved_context(candidate, context, custom_providers, pin)
 
 
+def admit_switch_result(switch, result):
+    """*result* when its context is usable, else the switch pipeline's failure result."""
+    try:
+        validate_model_selection(result, switch.custom_providers)
+    except ValueError as exc:
+        return switch.fail(str(exc), new_model=switch.new_model, target_provider=switch.target_provider,
+                           provider_label=switch.provider_label)
+    return result
+
+
 def update_switch_compressor(agent, custom_providers, effective_context_length, snapshot):
     """Validate the destination before changing the working compressor; reject atomically."""
     from agent.agent_runtime_helpers import _restore_switch_snapshot
