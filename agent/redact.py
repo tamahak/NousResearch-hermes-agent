@@ -1450,7 +1450,7 @@ def _redact_exact_values(text: str) -> str:
 
 
 def prepare_redaction(text: str, *, force: bool = False) -> tuple[str, bool]:
-    """Always scrub current vault and secret-source values before any optional pattern scan."""
+    """Scrub vault and secret-source values before any optional pattern scan."""
     return _redact_exact_values(text), force or _redact_enabled()
 
 
@@ -1500,11 +1500,9 @@ def redact_sensitive_text(text: str, *, force: bool = False, code_file: bool = F
     if not text:
         return text
     text, scan = prepare_redaction(text, force=force)
-    if not scan:
-        return text
-    return redact_credential_shapes(text, force=force, code_file=code_file, file_read=file_read,
-                                    secret_file=secret_file, redact_url_credentials=redact_url_credentials,
-                                    keep_phone_numbers=keep_phone_numbers)
+    return text if not scan else redact_credential_shapes(
+        text, force=force, code_file=code_file, file_read=file_read,
+        secret_file=secret_file, redact_url_credentials=redact_url_credentials, keep_phone_numbers=keep_phone_numbers)
 
 
 @as_read
