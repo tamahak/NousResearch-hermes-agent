@@ -27,7 +27,7 @@ from tools.results import GUARDRAIL_REFUSAL_KEY, current_archive_path
 from tools.user_device.routes import current_machine_shell
 from tools.builtin.files.fuzzy import fuzzy_find_and_replace
 from tools.builtin.files.v4a import PATCH_SHAPE_ERROR, PatchShape, patch_shape
-from tools.builtin.files.batch import validate_batch
+from tools.builtin.files.batch import has_batch_edits, validate_batch
 from tools.builtin.files.binary import has_binary_extension, is_sqlite_database
 from tools.builtin.files.result_paths import ResultPaths
 from tools.skill_provenance import is_background_review
@@ -1199,7 +1199,7 @@ def _validate_patch_request(
 ) -> str | None:
     if shape is None:
         return tool_error(PATCH_SHAPE_ERROR)
-    if edits is not None:
+    if has_batch_edits(edits):
         try:
             validate_batch(edits, mode=mode, old_string=old_string, new_string=new_string,
                            replace_all=replace_all, patch=patch)
@@ -1220,7 +1220,7 @@ def _execute_replace_patch(
     if not path:
         return tool_error("path required")
     target = resolved or path
-    if edits is not None:
+    if has_batch_edits(edits):
         return file_ops.patch_replace_batch(target, edits)
     if old_string is None or new_string is None:
         return tool_error("Send old_string and new_string, or send edits.")
