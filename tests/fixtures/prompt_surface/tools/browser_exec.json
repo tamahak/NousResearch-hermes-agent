@@ -8,7 +8,7 @@
         "type": "string"
       },
       "session": {
-        "description": "Named isolated browser session — its own daemon and (on cloud backends) own browser, so concurrent tasks don't share tabs. Reuse the same name on every related call; omit for the shared default session.",
+        "description": "Omit for this task’s own driver. To use additional sessions, reuse the same name on related calls. Names are shared within a profile; separate tabs on a shared browser still share sign-ins.",
         "type": "string"
       },
       "timeout_s": {

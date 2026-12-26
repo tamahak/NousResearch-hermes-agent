@@ -33,7 +33,7 @@ from pm.environments import site_import_paths
 from tools import browser_harness_lease as harness_lease
 from tools.browser_harness_dirs import (
     daemon_env, daemon_identity, harness_current_target, harness_endpoint, harness_owner, harness_pid_file,
-    namespace_harness_dirs, sidecar_daemon_name)
+    namespace_harness_dirs, release_owner_tabs, sidecar_daemon_name, task_daemon_name)
 from browser.lightpanda import merge_sane_path
 from browser import session_lifecycle
 from browser.session import REAL_PROFILE_SUFFIX, keeps_sign_ins, register_real_profile_session
@@ -702,6 +702,9 @@ _daemon_owners: dict[tuple[str, ...], set[str]] = {}
 # idle expiry of named daemons (``expire_idle_daemon`` / ``session_lifecycle._stop_idle_named_daemons``). Guarded by ``_driven_daemons_lock``.
 _daemon_calls_in_flight: dict[tuple[str, ...], int] = {}
 _daemon_last_use: dict[tuple[str, ...], float] = {}
+# Operator CDP and native cloud have no session record. Hold their drivers until turn cleanup,
+# then let the lease janitor expire them. None = eligible for expiry (immediately in headed mode).
+_task_turns: dict[tuple[str, ...], Optional[str]] = {}
 _live_generation = functools.partial(_lazy_call, "browser.session_cdp", "live_cdp_generation", 0,
                                      "live CDP generation lookup failed")  # this profile's publish count
 # Route cache key -> whether its last browser_exec ran on the hybrid local sidecar.
@@ -719,8 +722,12 @@ def stop_harness_daemons(home_key: Optional[str] = None) -> None:
     it resolves then."""
     with _driven_daemons_lock:
         daemons = sorted(key for key, home in _driven_daemons.items() if home_key in (None, home))
+        tabs = {d: tuple(_daemon_owners.get(d, ())) for d in daemons if d in _task_turns}
         for key in daemons:
             _forget_daemon_locked(key)
+    for daemon, owners in tabs.items():
+        for owner in owners:
+            release_owner_tabs(daemon_env({}, daemon), owner)
     _reload_daemons(daemons)
 
 
@@ -737,6 +744,7 @@ def driven_daemon_owners(daemon: tuple[str, ...]) -> tuple[str, ...]:
 
 
 def _forget_daemon_locked(daemon: tuple[str, ...]) -> bool:
+    _task_turns.pop(daemon, None)
     _daemon_last_use.pop(daemon, None)
     _daemon_owners.pop(daemon, None)
     return _driven_daemons.pop(daemon, None) is not None
@@ -779,8 +787,30 @@ def release_driven_daemon(daemon: tuple[str, ...]) -> None:
             _daemon_last_use[daemon] = time.monotonic()
 
 
-# Daemon names no idle expiry stops: the unnamed ``default`` daemon (and its sidecar) is one per profile,
-# shared by every unnamed call, so it stays bounded without one.
+def _track_task_daemon(daemon: tuple[str, ...], cache_key: str, task_id: str) -> None:
+    if session_lifecycle.bind_task_daemon(cache_key, daemon[-1]):
+        return
+    headed = _lazy_call("browser.session_cloud", "is_headed_mode", False, "headed mode lookup failed")
+    with _driven_daemons_lock:
+        if daemon in _driven_daemons:
+            _task_turns[daemon] = None if headed else task_id
+
+
+def release_task_turn(task_id: str, home: str) -> None:
+    with _driven_daemons_lock:
+        for daemon, task in _task_turns.items():
+            if task == task_id and _driven_daemons.get(daemon) == home:
+                _task_turns[daemon] = None
+                _daemon_last_use[daemon] = time.monotonic()
+
+
+def task_daemon_busy(name: str, home: Optional[str]) -> bool:
+    with _driven_daemons_lock:
+        return any(d[-1] == name and (not home or _driven_daemons.get(d) == home)
+                   for d in _daemon_calls_in_flight)
+
+
+# The task-less default and its sidecar are bounded without idle expiry.
 _UNEXPIRED_DAEMON_NAMES = frozenset({"default", sidecar_daemon_name("")})
 
 
@@ -798,7 +828,7 @@ def idle_named_daemon_candidates(keep=frozenset()) -> list[tuple[tuple[str, ...]
     with _driven_daemons_lock:
         return [(d, home, now - _daemon_last_use.get(d, now)) for d, home in _driven_daemons.items()
                 if d and d[-1] not in _UNEXPIRED_DAEMON_NAMES and d[-1] not in wildcard
-                and (home, d[-1]) not in keep and not _daemon_calls_in_flight.get(d)]
+                and (home, d[-1]) not in keep and not _task_turns.get(d) and not _daemon_calls_in_flight.get(d)]
 
 
 def _pid_file_gone(pid_file: Path) -> bool:
@@ -823,12 +853,15 @@ def expire_idle_daemon(daemon: tuple[str, ...], idle_s: float) -> bool:
     with _daemon_lock(daemon):
         now = time.monotonic()
         with _driven_daemons_lock:
-            if (daemon not in _driven_daemons or _daemon_calls_in_flight.get(daemon)
+            if (daemon not in _driven_daemons or _task_turns.get(daemon) or _daemon_calls_in_flight.get(daemon)
                     or now - _daemon_last_use.get(daemon, now) <= idle_s):
                 return False
+            owners = tuple(_daemon_owners.get(daemon, ())) if daemon in _task_turns else ()
         with harness_lease.expiry_window(pid_file, idle_s) as idle:
             if not idle:
                 return False
+            for owner in owners:
+                release_owner_tabs(daemon_env({}, daemon), owner)
             # Keep tracking until --reload exits cleanly (or pid_file is proved ENOENT), so a transient
             # CLI or stat failure retries on a later eligible sweep instead of leaking. Pushing
             # _daemon_last_use forward backs off the janitor by one idle_s so persistent failures do not
@@ -1104,17 +1137,19 @@ def browser_exec(code: str, session: str = "", timeout_s: int = _DEFAULT_TIMEOUT
                           "Run `hermes update` to re-sync it.")
 
     env = _base_subprocess_env()
-    if session:
-        if not _SESSION_RE.match(session):
-            return tool_error(f"Invalid session name {session!r}: use 1-64 letters, digits, "
-                              "dashes, or underscores (e.g. 'r7k2').")
-        env["BU_NAME"] = session
+    if session and not _SESSION_RE.match(session):
+        return tool_error(f"Invalid session name {session!r}: use 1-64 letters, digits, "
+                          "dashes, or underscores (e.g. 'r7k2').")
+    # Only the daemon name changes. The backend and supervisor still belong to the task.
+    daemon_name = session or task_daemon_name(task_id)
+    if daemon_name:
+        env["BU_NAME"] = daemon_name
     env, route_err, local_sidecar, generation = _route_exec_current(
         env, session, task_id, bool(local), local_sidecar, route_key)
     if route_err:
         return tool_error(route_err)
     if local_sidecar:
-        env["BU_NAME"] = sidecar_daemon_name(session)
+        env["BU_NAME"] = sidecar_daemon_name(daemon_name)
     _exec_route_is_sidecar[route_key] = local_sidecar
     local_engine = env.pop(_BOT_DESKTOP_BROWSER_SENTINEL, None)
     bot_desktop_browser = bool(local_engine)
@@ -1156,6 +1191,8 @@ def browser_exec(code: str, session: str = "", timeout_s: int = _DEFAULT_TIMEOUT
                 f"Nothing was run: {exc}. Retry the same call in a few seconds.", retryable=True)}
         try:  # from here on the lease and this call's registration are released however setup ends
             register_driven_daemon(daemon, harness_owner(env))
+            if task_id and not session:
+                _track_task_daemon(daemon, session_cache_key, task_id)
             if daemon[-1] not in _UNEXPIRED_DAEMON_NAMES:  # its idle expiry runs on the janitor, on every route
                 session_lifecycle.start_cleanup_thread()
             targets_log = _create_targets_log()
@@ -1330,7 +1367,7 @@ BROWSER_EXEC_SCHEMA: dict[str, Any] = {
         "type": "object",
         "properties": {
             "code": {"type": "string", "description": "Python using the pre-imported browser helpers."},
-            "session": {"type": "string", "description": "Named isolated browser session — its own daemon and (on cloud backends) own browser, so concurrent tasks don't share tabs. Reuse the same name on every related call; omit for the shared default session."},
+            "session": {"type": "string", "description": "Omit for this task’s own driver. To use additional sessions, reuse the same name on related calls. Names are shared within a profile; separate tabs on a shared browser still share sign-ins."},
             "timeout_s": {"type": "integer", "default": _DEFAULT_TIMEOUT_S,
                           "description": "Max seconds to wait for the code to finish.", "maximum": _MAX_TIMEOUT_S},
         },

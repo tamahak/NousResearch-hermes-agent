@@ -99,6 +99,142 @@ def test_a_call_reusing_the_daemon_during_teardown_keeps_it(isolated_sessions, m
     assert daemon in bu_cli._driven_daemons
 
 
+def test_turn_cleanup_keeps_the_same_task_in_another_profile(isolated_sessions, monkeypatch, tmp_path):
+    import json
+    import subprocess
+    from browser import session_cloud
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+
+    monkeypatch.setattr(session_cloud, "get_cloud_provider", lambda: None)
+    monkeypatch.setattr(bs, "_create_engine_session", lambda key: {
+        "cdp_url": "ws://127.0.0.1:47001/devtools/browser/test", "features": {"local": True}})
+    monkeypatch.setattr(bu_cli, "_attach_vault_supervisor", lambda *args: None)
+    monkeypatch.setattr(bu_cli, "_find_cli", lambda: ["stand-in"])
+    monkeypatch.setattr(bu_cli, "_driven_daemons", {})
+    stops = []
+
+    def run(cmd, code, env, timeout):
+        if "--reload" in cmd:
+            stops.append(env["BH_RUNTIME_DIR"])
+        return subprocess.CompletedProcess([], 0, env["BH_RUNTIME_DIR"], "")
+
+    monkeypatch.setattr(bu_cli, "_run_cli_killing_process_group", run)
+
+    def in_profile(profile, cleanup=False):
+        home = tmp_path / profile
+        home.mkdir(exist_ok=True)
+        token = set_hermes_home_override(str(home))
+        try:
+            if cleanup:
+                return lifecycle.cleanup_browser("same")
+            return json.loads(bu_cli.browser_exec("print(1)", task_id="same"))["output"]
+        finally:
+            reset_hermes_home_override(token)
+
+    a, b = in_profile("one"), in_profile("two")
+    assert a != b
+    in_profile("one", cleanup=True)
+    assert stops == [a] and len(isolated_sessions) == 1
+    in_profile("two", cleanup=True)
+    assert stops == [a, b] and not isolated_sessions
+
+
+def test_task_session_survives_cleanup_during_a_call(isolated_sessions, monkeypatch):
+    """Neither an idle sweep nor a concurrent turn cleanup should interrupt a running call."""
+    import json
+    import subprocess
+    from browser import session_cloud
+
+    monkeypatch.setattr(session_cloud, "get_cloud_provider", lambda: None)
+    monkeypatch.setattr(bs, "_create_engine_session", lambda key: {
+        "cdp_url": "ws://127.0.0.1:47001/devtools/browser/test", "features": {"local": True}})
+    monkeypatch.setattr(bu_cli, "_find_cli", lambda: ["stand-in"])
+    monkeypatch.setattr(bu_cli, "_attach_vault_supervisor", lambda *args: None)
+    monkeypatch.setattr(bu_cli, "_driven_daemons", {})
+    stopped = []
+    monkeypatch.setattr(bu_cli, "_reload_daemons", stopped.extend)
+
+    def during_call(*args):
+        bs._session_last_activity["task"] = 0
+        lifecycle.cleanup_inactive_sessions()
+        lifecycle.cleanup_browser("task")
+        assert not stopped and "task" in isolated_sessions
+        return subprocess.CompletedProcess([], 0, "ok", "")
+
+    monkeypatch.setattr(bu_cli, "_run_cli_killing_process_group", during_call)
+    assert json.loads(bu_cli.browser_exec("print(1)", task_id="task"))["success"]
+    bs._session_last_activity["task"] = 0
+    lifecycle.cleanup_inactive_sessions()
+    assert len(stopped) == 1 and not isolated_sessions
+
+
+@pytest.mark.parametrize("route", ["operator", "override", "native-cloud", "headed"])
+def test_task_drivers_reuse_their_page_until_idle(isolated_sessions, monkeypatch, tmp_path, route):
+    """No session record: two live drivers behind the same route, released independently."""
+    import json
+    import sys
+    from types import SimpleNamespace
+    from browser import session_cdp, session_cloud
+
+    endpoint = "ws://127.0.0.1:47001/devtools/browser/shared"
+    if route == "native-cloud":
+        monkeypatch.setattr(session_cloud, "get_cloud_provider", lambda: SimpleNamespace(name="browser-use"))
+        monkeypatch.setattr(bu_cli, "_browser_use_api_key_set", lambda: True)
+        monkeypatch.setattr(bu_cli, "_read_browser_cfg", lambda: {"cloud_provider": "browser-use"})
+    elif route == "override":
+        monkeypatch.setattr(session_cdp, "get_cdp_override", lambda: endpoint)
+    else:
+        monkeypatch.setenv("BU_CDP_WS", endpoint)
+    monkeypatch.setattr(session_cloud, "is_headed_mode", lambda: route == "headed")
+    monkeypatch.setattr(bu_cli, "_attach_vault_supervisor", lambda *args: None)
+    monkeypatch.setattr(bu_cli, "_driven_daemons", {})
+    monkeypatch.setattr(bu_cli, "_task_turns", {})
+    script = tmp_path / "driver.py"
+    script.write_text("""import os, sys
+from pathlib import Path
+name = os.environ.get('BU_NAME', 'default')
+page = Path(__file__).with_name(name)
+if '--reload' in sys.argv:
+    page.unlink()
+else:
+    if not page.exists():
+        page.write_text(sys.stdin.read().strip())
+    print(name, page.read_text())
+""", encoding="utf-8")
+    monkeypatch.setattr(bu_cli, "_find_cli", lambda: [sys.executable, str(script)])
+    released = []
+    monkeypatch.setattr(bu_cli, "release_owner_tabs", lambda env, owner: released.append(env["BU_NAME"]))
+    timeout = [0]
+    monkeypatch.setattr(bs, "_get_session_inactivity_timeout", lambda: timeout[0])
+
+    def drive(task, n):
+        result = json.loads(bu_cli.browser_exec(f"print({n})", task_id=task))
+        assert result["success"], result
+        return result["output"].strip().split(" ", 1)
+
+    a, first = drive("a", 1)
+    b, second = drive("b", 2)
+    assert a != b and (first, second) == ("print(1)", "print(2)")
+    assert "Invalid session" in json.loads(bu_cli.browser_exec("print(0)", session=a))["error"]
+    assert not isolated_sessions
+    if route != "headed":
+        lifecycle.cleanup_inactive_sessions()  # no turn has released its driver yet
+        assert not released
+        lifecycle.cleanup_browser("a")
+        timeout[0] = 3600
+        lifecycle.cleanup_inactive_sessions()
+        assert drive("a", 3) == [a, first]
+        lifecycle.cleanup_browser("a")
+        timeout[0] = 0
+        lifecycle.cleanup_inactive_sessions()
+        assert released == [a] and drive("b", 4) == [b, second]
+        lifecycle.cleanup_browser("b")
+    lifecycle.cleanup_inactive_sessions()
+    assert sorted(released) == sorted([a, b])
+    assert not bu_cli._driven_daemons
+    assert not (tmp_path / a).exists() and not (tmp_path / b).exists()
+
+
 def test_janitor_stops_idle_named_daemons_on_routes_without_a_session_record(isolated_sessions, monkeypatch,
                                                                               tmp_path):
     """An operator ``BU_CDP_URL`` (like ``/browser connect`` or Browser Use native cloud) creates no session
@@ -132,7 +268,7 @@ def test_janitor_stops_idle_named_daemons_on_routes_without_a_session_record(iso
                         lambda: 0 if str(get_hermes_home()) == other_home else here_timeout[0])
 
     def call(session: str) -> None:
-        assert json.loads(bu_cli.browser_exec("print(1)", session=session, task_id="t-idle"))["success"] is True
+        assert json.loads(bu_cli.browser_exec("print(1)", session=session, task_id="t-idle" if session else None))["success"] is True
 
     for session in ("research", "kept", "quiet", ""):
         call(session)
