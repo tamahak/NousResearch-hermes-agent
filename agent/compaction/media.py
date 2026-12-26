@@ -38,7 +38,12 @@ from agent.image_eviction_policy import (
     latched_retire_count,
     outbound_image_retire_count,
 )
-from session_rules.turns import _IMAGE_PART_TYPES, drop_stale_api_content
+from agent.vision_message_prep import (
+    extract_media_payloads as _extract_media_payloads,
+    media_placeholder as _media_placeholder,
+    multimodal_envelope_tag as _multimodal_envelope_tag,
+)
+from session_rules.turns import _ALL_MEDIA_PART_TYPES, _IMAGE_PART_TYPES, drop_stale_api_content
 
 logger = logging.getLogger(__name__)
 
@@ -83,8 +88,8 @@ _PartRewrite = Callable[[dict[str, Any], str], Optional[dict[str, Any]]]
 
 
 def _is_image_part(part: Any) -> bool:
-    """True if ``part`` is an image block (``image_url``, ``input_image``, or ``image``)."""
-    return isinstance(part, dict) and part.get("type") in _IMAGE_PART_TYPES
+    """True if ``part`` is a native media block (image, video, audio, or document)."""
+    return isinstance(part, dict) and part.get("type") in _ALL_MEDIA_PART_TYPES
 
 
 def _image_url_field(part: dict[str, Any]) -> Any:
@@ -99,10 +104,10 @@ def _content_has_images(content: Any) -> bool:
 
 
 def _replace_image_parts(parts: Any, placeholder: str) -> Optional[list[Any]]:
-    """New parts list with every image part replaced by a text placeholder; None if no images."""
+    """New parts list with every media part replaced by a text placeholder; None if none."""
     if not isinstance(parts, list) or not any(_is_image_part(p) for p in parts):
         return None
-    return [{"type": "text", "text": placeholder} if _is_image_part(p) else p for p in parts]
+    return [({"type": "text", "text": _media_placeholder(p, placeholder)} if _is_image_part(p) else p) for p in parts]
 
 
 def _tool_result_parts(content: Any) -> Any:
@@ -128,11 +133,12 @@ def _rewritten(msg: dict[str, Any], content: Any) -> dict[str, Any]:
 
 
 def _strip_images_from_tool_msg(msg: dict[str, Any]) -> Optional[dict[str, Any]]:
-    """Copy of a tool message with image payloads replaced (stale ``api_content`` dropped); ``None`` if nothing to strip."""
+    """Copy of a tool message with media payloads replaced (stale ``api_content`` dropped); ``None`` if nothing to strip."""
     content = msg.get("content")
     if isinstance(content, dict) and content.get("_multimodal"):
-        summary = content.get("text_summary") or "[screenshot removed to save context]"
-        return _rewritten(msg, f"[screenshot removed] {str(summary)[:200]}")
+        tag = _multimodal_envelope_tag(content)
+        summary = content.get("text_summary") or f"[{tag} removed to save context]"
+        return _rewritten(msg, f"[{tag} removed] {str(summary)[:200]}")
     stripped = _replace_image_parts(content, "[screenshot removed to save context]")
     return None if stripped is None else _rewritten(msg, stripped)
 
@@ -161,19 +167,13 @@ def _retire_stale_tool_result_images(
     return pruned
 
 
-def _image_payload(msg: dict[str, Any]) -> list[str]:
-    """Data URL / base64 string of each image block in a message (``""`` when unmeasurable)."""
-    parts = _tool_result_parts(msg.get("content"))
-    if not isinstance(parts, list):
-        return []
-    sources: list[str] = []
-    for p in parts:
-        if not _is_image_part(p):
-            continue
-        source = p.get("source")
-        data = _image_url_field(p) or (source.get("data") if isinstance(source, dict) else None)
-        sources.append(data if isinstance(data, str) else "")
-    return sources
+def _image_payload(msg: dict[str, Any], *, images_only: bool = False, exclude_remote_urls: bool = False) -> list[str]:
+    """Data URL / base64 string of each media block in a message (``""`` when unmeasurable)."""
+    return _extract_media_payloads(
+        _tool_result_parts(msg.get("content")),
+        images_only=images_only,
+        exclude_remote_urls=exclude_remote_urls,
+    )
 
 
 def evict_stale_outbound_tool_images(
@@ -184,25 +184,31 @@ def evict_stale_outbound_tool_images(
     Call this on the cloned ``api_messages`` list after sanitization — never pass persisted
     history. User uploads are reserved against the ceiling but never rewritten.
     """
-    carriers: list[tuple[int, list[str]]] = []  # (index, image sources), newest first
+    carriers: list[tuple[int, list[str], int]] = []  # (index, inline media payloads, image block count), newest first
     reserved: list[str] = []
+    reserved_img_blocks = 0
     for i in range(len(api_messages) - 1, -1, -1):
         msg = api_messages[i]
-        sources = _image_payload(msg) if isinstance(msg, dict) else []
+        sources = _image_payload(msg, exclude_remote_urls=True) if isinstance(msg, dict) else []
+        img_blocks = len(_image_payload(msg, images_only=True, exclude_remote_urls=True)) if isinstance(msg, dict) else 0
         if sources and msg.get("role") == "tool":
-            carriers.append((i, sources))
+            carriers.append((i, sources, img_blocks))
         else:
             reserved.extend(sources)
+            reserved_img_blocks += img_blocks
     retire = outbound_image_retire_count(
-        [len(sources) for _, sources in carriers],
-        len(reserved),
-        carrier_bytes_newest_first=[sum(map(len, sources)) for _, sources in carriers],
+        [img_blocks for _, _, img_blocks in carriers],
+        reserved_img_blocks,
+        carrier_bytes_newest_first=[sum(map(len, sources)) for _, sources, _ in carriers],
         reserved_bytes=sum(map(len, reserved)),
-        many_image_safe=images_all_within_many_image_limit([*reserved, *(x for _, ss in carriers for x in ss)]),
+        many_image_safe=images_all_within_many_image_limit([
+            s for m in api_messages if isinstance(m, dict)
+            for s in _image_payload(m, images_only=True)
+        ]),
     )
-    retire = latched_retire_count(retire, [api_messages[i].get("tool_call_id") for i, _ in carriers], retired_ids)
+    retire = latched_retire_count(retire, [api_messages[i].get("tool_call_id") for i, _, _ in carriers], retired_ids)
     pruned = 0
-    for i, _ in carriers[len(carriers) - retire:]:
+    for i, _, _ in carriers[len(carriers) - retire:]:
         new_msg = _strip_images_from_tool_msg(api_messages[i])
         if new_msg is not None:
             api_messages[i] = new_msg
