@@ -65,7 +65,7 @@ const COPY: Record<BundledLocale, AgentDirectoryCopy> = {
   },
   pt: {
     addSection: 'Adicionar seção',
-    importAgent: 'Importar agente de arquivo…',
+    importAgent: 'Importar agente de um arquivo…',
     createAgent: 'Criar agente',
     sectionDialog: {
       title: 'Adicionar seção',
