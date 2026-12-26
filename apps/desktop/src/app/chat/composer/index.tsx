@@ -758,6 +758,8 @@ export const ChatBar = memo(function ChatBar({
     composerSurfaceRef,
     editorRef,
     poppedOut,
+    running: busy,
+    surfaceKey: focusKey,
     sessionKey: activeQueueSessionKey
   })
 
