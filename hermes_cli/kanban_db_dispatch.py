@@ -88,8 +88,8 @@ class DispatchResult:
     telemetry can tell "stuck" from "correctly idle"."""
     skipped_per_profile_capped: list[tuple[str, str, int]] = field(default_factory=list)
     """``(task_id, assignee, current_running_count)`` deferred because the
-    assignee is at ``kanban.max_in_progress_per_profile``. Picked up on a later
-    tick; separate bucket so dashboards show "profile busy" vs "stuck"."""
+    assignee reached its override or the per-profile fallback. These cards
+    stay eligible for a later tick."""
     crashed: list[str] = field(default_factory=list)
     """Task ids reclaimed because their worker PID disappeared."""
     auto_blocked: list[str] = field(default_factory=list)
@@ -2034,16 +2034,20 @@ def _tick_spawn_budget(
 ) -> tuple[Optional[int], Optional[int]]:
     """Remaining spawns and the board ceiling to recheck at claim time (None is unlimited).
 
+    Both max_spawn and max_in_progress include workers from earlier ticks.
     Other boards share the host budget. Sample them outside the write transaction
     so claiming a card never opens another board while holding this board's write lock.
     """
+    running_count = count_running_tasks(conn) if max_spawn is not None or max_in_progress is not None else 0
+    if max_spawn is not None and running_count >= max_spawn:
+        return 0, max_spawn
     board_limit = max_spawn
     if max_in_progress is not None:
         available = max_in_progress - count_running_tasks_other_boards(board)
         board_limit = available if board_limit is None else min(available, board_limit)
     spawn_budget = None
     if board_limit is not None:
-        spawn_budget = board_limit - count_running_tasks(conn)
+        spawn_budget = board_limit - running_count
         if spawn_budget <= 0:
             return 0, board_limit
 
@@ -2124,7 +2128,7 @@ def _resolve_default_assignee(default_assignee: Optional[str]) -> Optional[str]:
         profile_exists = _profile_exists_fn()
         if profile_exists is not None and not profile_exists(name):
             return None
-    return name
+    return _kb._canonical_assignee(name)
 
 
 # The dispatch lock has been released here. Fire the tick observer strictly OUTSIDE the single-writer
@@ -2177,16 +2181,9 @@ def _dispatch_once_locked(
         normalize_profile_cap_overrides(max_in_progress_per_profile_overrides),
     )
     per_profile_running = limits.running_counts(conn)
-    # Review-lane reservation: the ready loop runs first and would otherwise
-    # consume the ENTIRE shared budget, starving reviews under a sustained ready
-    # backlog. When spawnable review work exists and there is any budget, hold
-    # one slot back.
-    ready_budget = spawn_budget
-    if spawn_budget is not None and spawn_budget > 0 and _any_spawnable_review(
-        conn, review_rows, board=board,
-        limits=limits, per_profile_running=per_profile_running,
-    ):
-        ready_budget = max(spawn_budget - 1, 0)
+    # Decide whether to reserve the last slot only when we reach it. Earlier
+    # ready spawns in this tick may have filled the last reviewer's profile cap.
+    ready_budget = spawn_budget - 1 if spawn_budget is not None and review_rows else spawn_budget
     lane_kwargs: dict[str, Any] = dict(
         dry_run=dry_run, ttl_seconds=ttl_seconds, board=board,
         failure_limit=failure_limit, spawn_fn=spawn_fn,
@@ -2196,7 +2193,11 @@ def _dispatch_once_locked(
     spawned = 0
     for row in ready_rows:
         if ready_budget is not None and spawned >= ready_budget:
-            break
+            if spawned == spawn_budget or _any_spawnable_review(
+                conn, review_rows, board=board, limits=limits, per_profile_running=per_profile_running,
+            ):
+                break
+            ready_budget = spawn_budget
         row_assignee = row["assignee"]
         if not row_assignee:
             row_assignee = _kbda.fill_default_assignee(conn, row["id"], default_assignee, result, dry_run=dry_run)
