@@ -164,6 +164,9 @@ def _adopt_live_compression_child(
             agent._memory_manager.on_session_switch(
                 child_session_id, parent_session_id=parent_session_id, reset=False, reason="compression"
             )
+    # The adopted child already carries the rewritten transcript.
+    from agent.context_engine.boundaries import reset_after_context_boundary
+    reset_after_context_boundary(agent)
     return recovered
 
 

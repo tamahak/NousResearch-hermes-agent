@@ -36,6 +36,7 @@ from agent.context_engine.host import (
 )
 from agent.compaction.conversation_compression_codex import _compress_context_via_codex_app_server
 from agent.compaction.native_compaction import has_new_native_compaction_checkpoint, wrap_compress_with_native_manual
+from agent.context_engine.boundaries import note_context_boundary
 from agent.tool_guardrails import _reset_read_dedup_caches
 from agent.turn_identity_projection import compress_keeping_turn, publish_selected_candidate, record_selection
 from agent.compaction.conversation_compression_deadline import (
@@ -1644,10 +1645,7 @@ def compress_context(
         agent._last_compression_outcome = (
             committed_outcome if lifecycle.history_kept else CompressionOutcome("commit_failed"))
         if lifecycle.history_kept:
-            _reset_read_dedup_caches(task_id, session_id=agent.session_id or "", agent=agent, messages=compressed)
-            with contextlib.suppress(Exception):
-                from tools.vision_tools_history_budget import forget_compacted_attachments
-                forget_compacted_attachments(compressed)
+            note_context_boundary(agent, task_id, messages=compressed)
             _record_committed_attempt_effect(agent, effect_messages_before, compressed, verbatim_tail, split_status)
             refresh_if_seeded(agent)
         _emit_compression_attempt_telemetry(
