@@ -74,6 +74,7 @@ import {
   packagedReleaseChannel
 } from './app-version'
 import { installApplicationMenuAfterFirstWindow } from './application-menu-startup'
+import { createArchivedLoadContext } from './archived-load-context'
 import { joinBackendApiUrl } from './backend-api-url'
 import { stopBackendChild as stopBackendChildImpl, waitForBackendExit } from './backend-child'
 import {
@@ -218,7 +219,6 @@ import {
   quarantineNotices,
   reconcileAppliedGlobalConnection,
   registryDialConnectionId,
-  registrySourceOwnsPrimaryBackend,
   rememberSshEnumeration,
   type ResolvedConnectionDescriptor,
   resolvedConnectionId,
@@ -579,7 +579,7 @@ import {
   probeCachedConnectionInstallId,
   rememberConnectionInstallId
 } from './registry-backend-identity'
-import { collectRegistrySessionSources } from './registry-session-sources'
+import { collectRegistrySessionSources, reusedPrimarySshDescriptor } from './registry-session-sources'
 import { releaseHolderRetry } from './release-holder-consent'
 import { resolveRemoteLaunchTarget, waitForRemoteBackendWithCloudCascade } from './remote-launch-target'
 import * as remoteLifecycle from './remote-lifecycle'
@@ -14041,10 +14041,14 @@ async function postJsonForBackend(descriptor, path, body, opts: any = {}) {
 // Any-method REST call against a resolved backend descriptor, the one sink for renderer-routed paths (so the
 // join refuses any path that would move the credentials off the backend origin). OAuth backends prefer a native
 // bearer (cookieless RFC 8252) and fall back to the cookie partition; token/local use the session-token header.
+// #160495: within one Archived load each backend session-list read is sent once.
+const archivedLoadMemo = createArchivedLoadContext()
+
 const fetchJsonForBackend = createBackendJsonFetcher({
   ensureNativeAccessToken,
   fetchJson,
-  fetchJsonViaOauthSession
+  fetchJsonViaOauthSession,
+  readThrough: archivedLoadMemo.read
 })
 
 ipcMain.handle('hermes:connection-config:probe', async (_event, rawUrl) => probeRemoteAuthMode(rawUrl, fetchPublicJson))
@@ -14458,7 +14462,9 @@ async function interceptSessionRequestForRemote(request, registryConnectionId = 
       return profileHasRemoteOverride(requested) ? remoteSessionList(requested, searchParams) : undefined
     }
 
-    return mergeRemoteProfileSessions(searchParams, remoteProfiles, registrySources, registryConnectionId)
+    return archivedLoadMemo.during(searchParams, registryConnectionId, () =>
+      mergeRemoteProfileSessions(searchParams, remoteProfiles, registrySources, registryConnectionId)
+    )
   }
 
   // Batched sidebar slices. With no remote profiles the local batched endpoint
@@ -14726,37 +14732,13 @@ async function pooledRegistrySessionSources(includeLocal = false): Promise<Regis
       connections: registry.connections,
       pool: backendPool.entries(),
       scopePrefix: backendScopePrefix,
-      reusedPrimary: connectionId => reusedPrimarySshDescriptor(registry, connectionId),
+      reusedPrimary: connectionId =>
+        reusedPrimarySshDescriptor(registry, connectionId, backendConnectionState.getPromise()),
       installId: (connectionId, descriptor) => boundedInstallId(probeConnectionInstallId(connectionId, descriptor)),
       sharedProfiles: sharedSshProfiles
     },
     includeLocal
   )
-}
-
-// The running primary descriptor when it IS this registry SSH connection: its
-// registry routes reuse it rather than pooling a backend. Never starts one.
-async function reusedPrimarySshDescriptor(registry, connectionId: string) {
-  const pending = connectionId === registry.primary ? backendConnectionState.getPromise() : null
-
-  if (!pending) {
-    return null
-  }
-
-  try {
-    const descriptor = await Promise.race([
-      pending,
-      new Promise((_, reject) => setTimeout(() => reject(new Error('pending')), 2_000))
-    ])
-
-    return descriptor?.mode === 'remote' &&
-      descriptor.remoteKind === 'ssh' &&
-      registrySourceOwnsPrimaryBackend(registry, connectionId, descriptor)
-      ? descriptor
-      : null
-  } catch {
-    return null
-  }
 }
 
 // RT-42: install_id of the backend the primary session aggregate reads (see the module).
@@ -14841,6 +14823,7 @@ async function handleHermesApiRequest(request) {
   // An absent/empty id falls through to the byte-identical v1 route below.
   // Explicit `local` stays registry-pinned so it cannot inherit a v1 remote.
   const registryConnectionId = apiRequestRegistryConnectionId(request)
+  archivedLoadMemo.notePage(request?.path, registryConnectionId)
 
   // A launched profile's listing is this computer's to answer, also when the
   // request is pinned to "This device"; a pinned remote gateway answers its own.
