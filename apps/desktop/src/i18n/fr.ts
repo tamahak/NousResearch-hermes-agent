@@ -5432,7 +5432,8 @@ export const frOverrides = {
     page: {
       copyPageUrl: "Copier l'URL de la page",
       inspectElement: "Inspecter l'élément"
-    }
+    },
+    searchWeb: text => `Rechercher "${text}" avec Google`
   },
   assistant: {
     thread: {
