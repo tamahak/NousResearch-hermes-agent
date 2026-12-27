@@ -2112,6 +2112,7 @@ export interface HermesReadDirEntry {
 export interface HermesReadDirResult {
   entries: HermesReadDirEntry[]
   error?: string
+  isSymbolicLink?: boolean
 }
 
 export interface HermesPreviewFileChanged {
