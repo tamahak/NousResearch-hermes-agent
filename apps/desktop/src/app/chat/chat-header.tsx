@@ -18,6 +18,7 @@ import {
   TitlebarToolsWidthContext
 } from '../shell/titlebar'
 
+import { ConversationSearch } from './conversation-search'
 import { ProfileTag } from './profile-tag'
 import { SessionActionsMenu } from './sidebar/session-actions-menu'
 
@@ -108,7 +109,7 @@ export function ChatHeader({
       style={titlebarToolsWidth ? ({ '--titlebar-tools-width': titlebarToolsWidth } as CSSProperties) : undefined}
     >
       <div
-        className={cn(titlebarHeaderTitleClass, showProfileTag && 'flex items-center')}
+        className={cn(titlebarHeaderTitleClass, 'flex items-center')}
         style={{
           maxWidth:
             'calc(100vw - var(--titlebar-content-inset,0px) - var(--titlebar-tools-right) - var(--titlebar-tools-width) - 1.5rem)'
@@ -128,6 +129,7 @@ export function ChatHeader({
         >
           <ChatHeaderIdentitySlot sessionId={identitySessionId} title={title} />
         </SessionActionsMenu>
+        <ConversationSearch />
       </div>
     </header>
   )
