@@ -14625,6 +14625,18 @@
             ],
             "default": null,
             "title": "Status"
+          },
+          "attachments_used": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Attachments Used"
           }
         },
         "required": [
