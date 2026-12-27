@@ -85,11 +85,23 @@ messaging platforms you can ask the agent to send you a screenshot — it arrive
 as a native photo attachment.
 
 **Parameters.** Besides `code`, the tool takes `timeout_s` (default 300, max
-1800) and `session`. Each `session` name gets its own driver process and its
-own browser (a separate Chromium locally, a separate cloud browser on cloud
-providers), so parallel subagents or simultaneous chats don't clobber one
-shared browser. Omitting `session` uses the shared default session, which is
-fine for one-at-a-time browsing. When [real-profile browsing](#real-profile-browsing-use-your-own-logins)
+1800) and `session`. Omit `session` to use the task's own driver. Repeated calls
+in that task reuse it. To run additional sessions, give each a name and reuse
+that name on related calls. The same explicit name selects the same driver
+within a Hermes profile. Calls without a task ID or name use the default driver.
+
+Separate local browsers or per-conversation sandboxes have separate browser
+state. On a shared browser (for example, `/browser connect`, a persistent
+profile or a shared Bot Desktop), drivers start with separate tabs, **not**
+separate cookie jars or sign-ins.
+
+Task drivers stop when their browser sessions are released. On a connected
+endpoint or a directly autospawned Browser Use cloud browser, the driver can
+stay available between turns. The inactivity janitor stops it after
+`browser.inactivity_timeout` without another call, counted from turn cleanup
+(or the last call in headed mode).
+
+When [real-profile browsing](#real-profile-browsing-use-your-own-logins)
 is on, the tool also exposes a `local` flag (see that section).
 
 :::note

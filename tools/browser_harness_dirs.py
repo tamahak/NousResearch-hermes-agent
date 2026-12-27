@@ -12,8 +12,10 @@ dir under ``$XDG_RUNTIME_DIR`` or the socket temp root.
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import os
+import secrets
 import socket
 import stat
 import sys
@@ -29,6 +31,17 @@ _LINUX_SOCKET_DIR_BUDGET = 107 - len("/bu-.sock") - 64
 
 # The env keys that, with BU_NAME, identify one harness daemon (a profile's dirs are its own).
 HARNESS_DIR_KEYS = ("BH_RUNTIME_DIR", "BH_RUNTIME_DIR_SHARED", "BH_TMP_DIR", "BH_TMP_DIR_SHARED")
+
+
+# Never expose a task id as a filename or let a model-selected session address a task daemon.
+_TASK_DAEMON_KEY = secrets.token_bytes(16)
+
+
+def task_daemon_name(task_id: Optional[str]) -> str:
+    """Process-local BU_NAME outside the explicit session namespace; task-less calls keep their default."""
+    if not task_id:
+        return ""
+    return "_t-" + hmac.new(_TASK_DAEMON_KEY, str(task_id).encode(), hashlib.sha256).hexdigest()[:20]
 
 
 def sidecar_daemon_name(name: str) -> str:
@@ -123,6 +136,12 @@ def harness_current_target(env: dict, timeout: float = 2.0) -> Optional[str]:
     reply = _ask_daemon(env, {"meta": "connection_status", "owner": harness_owner(env)}, timeout)
     target = reply.get("target_id") if reply else None
     return target if isinstance(target, str) and target else None
+
+
+def release_owner_tabs(env: dict, owner: str) -> None:
+    """Best effort before shutdown: 0.1.16 preserves owner state across --reload. The daemon
+    releases only this owner's tabs, keeping marked tabs, pre-existing pages and the last page."""
+    _ask_daemon(env, {"meta": "release_tabs", "owner": owner}, 2.0)
 
 
 def harness_endpoint(env: dict, timeout: float = 2.0) -> Optional[str]:

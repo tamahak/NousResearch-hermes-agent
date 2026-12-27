@@ -13,6 +13,7 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
+import sys
 import threading
 import time
 from collections.abc import Iterable
@@ -24,7 +25,7 @@ from agent.proxy_bypass import loopback_connect_kwargs
 from browser import session_cdp as _session_cdp
 from browser.supervisor import SUPERVISOR_REGISTRY
 from hermes_cli.config_backend import ConfigBackendUnavailable
-from hermes_constants import get_hermes_home, reset_hermes_home_override, set_hermes_home_override
+from hermes_constants import get_hermes_home, hermes_home_key, reset_hermes_home_override, set_hermes_home_override
 from tools import browser_harness_dirs
 
 logger = logging.getLogger(__name__)
@@ -180,8 +181,21 @@ def _close_cloud_session(session_info: dict[str, Any]) -> None:
         logger.warning("Could not close cloud browser session: %s", e)
 
 
-def _named_daemon_name(cache_key: str) -> Optional[str]:
-    """``BU_NAME`` of a named ``browser_exec`` session key (``bu-named-<name>[@<home>][::local]``), else None."""
+def bind_task_daemon(cache_key: str, name: str) -> bool:
+    """Tie the actual task daemon to its session, without parsing a task id out of a cache key."""
+    bs = _bs()
+    with bs._cleanup_lock:
+        info = bs._active_sessions.get(cache_key)
+        if info is None or info.get("home_key") not in (None, "", hermes_home_key()):
+            return False
+        info["task_daemon"] = name
+        return True
+
+
+def _named_daemon_name(cache_key: str, info: Optional[dict] = None) -> Optional[str]:
+    """Task daemon recorded on dispatch, or the name encoded in an explicit session key."""
+    if info and info.get("task_daemon"):
+        return info["task_daemon"]
     bs = _bs()
     sidecar = bs.is_local_sidecar_key(cache_key)
     base = cache_key[:-len(bs.LOCAL_SUFFIX)] if sidecar else cache_key.removesuffix(bs.REAL_PROFILE_SUFFIX)
@@ -199,9 +213,9 @@ def _bu_cli():
 
 def _daemons_for_session(cache_key: str, session_info: dict[str, Any], *,
                          exclusive: bool = False) -> list[tuple[str, ...]]:
-    """Harness daemons of named session ``cache_key`` (empty for unnamed sessions). ``exclusive`` also
+    """Harness daemons of session ``cache_key``. ``exclusive`` also
     returns none while another live record (e.g. the cloud route beside its ``::rp`` one) drives that BU_NAME."""
-    name = _named_daemon_name(cache_key)
+    name = _named_daemon_name(cache_key, session_info)
     if not name:
         return []
     if exclusive:
@@ -213,8 +227,8 @@ def _daemons_for_session(cache_key: str, session_info: dict[str, Any], *,
 
 def _daemon_name_shared(cache_key: str, session_info: dict[str, Any]) -> bool:
     """Whether another live record maps to ``cache_key``'s daemon name and home; hold ``_cleanup_lock``."""
-    name, home = _named_daemon_name(cache_key), session_info.get("home_key")
-    return any(k != cache_key and _named_daemon_name(k) == name and info.get("home_key") in (None, "", home)
+    name, home = _named_daemon_name(cache_key, session_info), session_info.get("home_key")
+    return any(k != cache_key and _named_daemon_name(k, info) == name and info.get("home_key") in (None, "", home)
                for k, info in _bs()._active_sessions.items())
 
 
@@ -559,19 +573,33 @@ def cleanup_single_session(cache_key: str) -> None:
         logger.debug("Closed browser session %s", cache_key)
 
 
+def _task_driver_busy(cache_key: str) -> bool:
+    bs = _bs()
+    with bs._cleanup_lock:
+        info = bs._active_sessions.get(cache_key, {})
+        name = info.get("task_daemon")
+        return bool(name and _bu_cli().task_daemon_busy(name, info.get("home_key")))
+
+
 def cleanup_browser(task_id: Optional[str] = None) -> None:
     """Close the sessions serving ``task_id``: its exact key, its hybrid ``::local`` sidecar, and the
     served-profile-tagged keys browser_exec builds for it (``<task>@<home>``). Per-turn cleanup calls this
     with the bare task id."""
     task = task_id or "default"
+    home = hermes_home_key()
+    # Don't import and register browser tools on turns that never used them.
+    if release := getattr(sys.modules.get("tools.browser_use_cli"), "release_task_turn", None):
+        release(task, home)
     bs = _bs()
     with bs._cleanup_lock:
         if bs.is_local_sidecar_key(task):
             keys = [task] if task in bs._active_sessions else []
         else:
             keys = [key for key in bs._active_sessions if key == task or bs.owner_task_id(key) == task]
-    for key in keys:
-        cleanup_single_session(key)
+        owned = [key for key in keys if bs._active_sessions[key].get("home_key") in (None, "", home)]
+    for key in owned:
+        if not _task_driver_busy(key):  # a running call keeps its session until the next sweep
+            cleanup_single_session(key)
     if not keys:
         _forget_session_tracking(task)
 
@@ -733,7 +761,7 @@ def cleanup_inactive_sessions() -> None:
                 if now - last > bs.BROWSER_SESSION_INACTIVITY_TIMEOUT]
     for key, elapsed in idle:
         with _session_owner_scope(key):
-            if _human_holds_shared_browser(key):
+            if _human_holds_shared_browser(key) or _task_driver_busy(key):
                 update_session_activity(key)
                 continue
         _cleanup_one_inactive(key, elapsed)
@@ -749,7 +777,7 @@ def _stop_idle_named_daemons() -> None:
     bs = _bs()
     with bs._cleanup_lock:
         recorded = frozenset((info.get("home_key") or None, name) for key, info in bs._active_sessions.items()
-                             if (name := _named_daemon_name(key)))
+                             if (name := _named_daemon_name(key, info)))
     timeouts: dict = {}
     for daemon, home, idle_s in _bu_cli().idle_named_daemon_candidates(keep=recorded):
         # Nothing is untracked before its stop, so a profile that cannot be entered now (its config backend
