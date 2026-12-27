@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 
 import { test } from 'vitest'
 
+import { primaryAggregateConnectionId, tagPrimaryAggregateRows } from './primary-aggregate-owner'
 import {
   applyRegistrySessionTotals,
   buildSidebarSessionSliceParams,
@@ -19,13 +20,11 @@ import {
   mergeProfileSessionWindow,
   mergeRegistrySessionRows,
   pathWithRemoteOwnerScope,
-  primaryAggregateConnectionId,
   remoteOwnerRoutePath,
   remoteProfileQueryScope,
   settleRemoteProfileSessions,
   shouldIncludeLocalRegistrySessionSource,
   spliceRegistrySessionRows,
-  tagPrimaryAggregateRows,
   tagPrimarySessionRows,
   tagRegistrySessionResponse,
   tagRemoteSessionRows,

@@ -3,7 +3,8 @@ import assert from 'node:assert/strict'
 import { test } from 'vitest'
 
 import { createGlobalRemoteSessionRoute, probeRemoteAuthMode } from './global-remote-session-route'
-import { fetchPrimaryProfileSessions, primaryAggregateConnectionId } from './profile-session-routing'
+import { primaryAggregateConnectionId } from './primary-aggregate-owner'
+import { fetchPrimaryProfileSessions } from './profile-session-routing'
 
 // Mixed remote mode (#81198): app-global remote + an explicit override on the active profile.
 const globalConn = {
@@ -65,9 +66,25 @@ test('an offline global remote settles as a named error instead of holding the s
 test('the aggregate owner is the global remote it was read from, not the override', async () => {
   const { sessions } = route()
 
-  assert.equal(await primaryAggregateConnectionId(sessions.aggregateBackend), 'conn-global')
+  await sessions.request('/api/profiles/sessions?profile=all', 'GET')
+  assert.equal(await primaryAggregateConnectionId(sessions.aggregateOwner), 'conn-global')
   const plain = route({ primaryHasRemoteOverride: () => false }).sessions
-  assert.equal(await primaryAggregateConnectionId(plain.aggregateBackend), 'conn-override')
+  assert.equal(await primaryAggregateConnectionId(plain.aggregateOwner), 'conn-override')
+})
+
+test('naming the owner after a failed read does not dial the global remote again', async () => {
+  let dials = 0
+
+  const { sessions } = route({
+    waitReady: async () => {
+      dials += 1
+      throw new Error('connect ECONNREFUSED')
+    }
+  })
+
+  await assert.rejects(sessions.request('/api/profiles/sessions?profile=all', 'GET'))
+  assert.equal(await primaryAggregateConnectionId(sessions.aggregateOwner), null)
+  assert.equal(dials, 1)
 })
 
 // --- probeRemoteAuthMode ---------------------------------------------------

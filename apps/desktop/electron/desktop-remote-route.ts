@@ -7,7 +7,7 @@ import {
   profileSshOverride
 } from './connection-config'
 import { backendScopeKey, type ConnectionKind, type ConnectionRegistry, LOCAL_CONNECTION_ID } from './connection-registry'
-import { matchingConnectionId, type StoredRoute } from './connection-route-identity'
+import { connectionIdForBackendUrl, matchingConnectionId, type StoredRoute } from './connection-route-identity'
 import { assertLocalBackendAllowed, isLightVariant } from './install-stamp'
 
 /** Light's primary for this run, when the shared list has none that Light can use. */
@@ -82,6 +82,12 @@ export function backendDialKey(connectionId: null | string | undefined, profile:
 
   return backendScopeKey(connectionId, profile)
 }
+
+/** Names the saved connection a backend URL belongs to, reading the registry fresh on every call. */
+export const savedConnectionForUrl =
+  (readRegistry: () => ConnectionRegistry) =>
+  (url: unknown, kind: 'cloud' | 'remote'): string | undefined =>
+    connectionIdForBackendUrl(readRegistry(), url, kind)
 
 type RouteSource = 'env' | 'profile' | 'registry' | 'settings'
 

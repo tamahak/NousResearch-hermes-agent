@@ -49,6 +49,7 @@ function withinBudget<T>(work: Promise<T>, budgetMs: number): Promise<T> {
 
 export function createGlobalRemoteSessionRoute(deps: GlobalRemoteSessionDeps) {
   let pending: null | Promise<RemoteConnection> = null
+  let served: null | RemoteConnection = null
 
   const connect = async (): Promise<RemoteConnection> => {
     const remote = await deps.resolveGlobalRemote()
@@ -69,10 +70,18 @@ export function createGlobalRemoteSessionRoute(deps: GlobalRemoteSessionDeps) {
     const attempt = connection()
 
     try {
-      return await deps.request(await attempt, path, method, body)
+      const conn = await attempt
+      const response = await deps.request(conn, path, method, body)
+
+      if (pending === attempt) {
+        served = conn
+      }
+
+      return response
     } catch (error) {
       if (pending === attempt) {
         pending = null
+        served = null
       }
 
       throw error
@@ -91,7 +100,9 @@ export function createGlobalRemoteSessionRoute(deps: GlobalRemoteSessionDeps) {
   const usesGlobal = () => resolveProfileSessionAggregateRoute(fetchOptions()) === 'global-remote'
 
   return {
-    /** The backend the aggregate is read from: its owner tags the rows and its install id dedupes totals. */
+    /** The backend whose rows were read. Never dials: after a failed read there are no rows to name. */
+    aggregateOwner: async (): Promise<unknown> => (usesGlobal() ? served : deps.resolvePrimary()),
+    /** The backend the aggregate is read from: its install id dedupes totals. */
     aggregateBackend: (): Promise<unknown> =>
       usesGlobal()
         ? withinBudget(connection(), deps.readBudgetMs ?? GLOBAL_REMOTE_READ_BUDGET_MS)
@@ -101,6 +112,7 @@ export function createGlobalRemoteSessionRoute(deps: GlobalRemoteSessionDeps) {
       usesGlobal() ? requestGlobal(path, method, body) : deps.requestPrimary(path, method, body),
     reset: () => {
       pending = null
+      served = null
     }
   }
 }
