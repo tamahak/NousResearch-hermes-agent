@@ -27,7 +27,7 @@ from typing import Any, NamedTuple, Optional
 from agent.proxy_bypass import is_loopback_host
 from agent.bedrock_service_tiers import BEDROCK_ULTRAFAST_ROUTES, bedrock_fast_mode_overrides
 from hermes_cli.models_cache_lock import (
-    _cache_entry, _cache_entry_valid, _live_result_entry, defer_openrouter_recheck, defer_recheck, kept_rows,
+    _cache_entry, _cache_entry_valid, _live_result_entry, defer_openrouter_recheck, defer_recheck, kept_rows, new_recheck,
     recheck_deferred, rows_to_recheck, write_under_cache_lock)
 from hermes_cli.models_process_fingerprint import drop_outdated_catalog_memo, plugin_settings_identity, process_catalog_identity
 from hermes_cli.route_identity import normalize_route_base_url
@@ -52,6 +52,7 @@ from hermes_cli.models_catalog_static import (
     _PROVIDER_RETIRED_ALIASES,
     _SILENT_DEFAULT_PROVIDERS,
     _xai_finalize_catalog,
+    has_live_source,
     static_catalog_providers)
 from hermes_cli.models_reasoning_caps import (
     _OPENROUTER_CATALOG_URL,
@@ -66,7 +67,8 @@ from hermes_cli.models_local import (
     _ollama_local_catalog,
     _ollama_probe_cache_key,
     _root_for_ollama_native_api,
-    fetch_ollama_cloud_models)
+    fetch_ollama_cloud_models,
+    forget_ollama_probes)
 
 logger = logging.getLogger(__name__)
 
@@ -160,7 +162,7 @@ class _OpenRouterSnapshot(NamedTuple):
     curated: list[tuple[str, str]]
     in_ttl: bool
     matches_manifest: bool
-    recheck_deferred: bool = False  # OpenRouter didn't answer the last refresh: don't ask again yet
+    saved: dict[str, Any]  # the row as read
 
 
 def _read_openrouter_catalog_disk() -> _OpenRouterSnapshot | None:
@@ -178,7 +180,7 @@ def _read_openrouter_catalog_disk() -> _OpenRouterSnapshot | None:
     except (TypeError, ValueError):
         in_ttl = False
     return _OpenRouterSnapshot(
-        curated, in_ttl, obj.get("manifest_at") == manifest_written_at(), recheck_deferred(obj, time.time()))
+        curated, in_ttl, obj.get("manifest_at") == manifest_written_at(), obj)
 
 
 def _write_openrouter_catalog_disk(curated: list[tuple[str, str]], manifest_at: float) -> None:
@@ -655,7 +657,7 @@ def fetch_openrouter_models(
     A list from the current manifest refreshes in the background on expiry. ``cache_only``
     also avoids waiting when the manifest changed or the list is missing."""
     snapshot = _read_openrouter_catalog_disk()
-    if snapshot is not None and snapshot.recheck_deferred and not force_refresh:
+    if snapshot is not None and recheck_deferred(snapshot.saved, time.time()) and not force_refresh:
         return CuratedFallbackModels(snapshot.curated)
     if snapshot is not None and snapshot.matches_manifest and not force_refresh:
         if not snapshot.in_ttl:
@@ -678,8 +680,8 @@ def fetch_openrouter_models(
 
     live = _fetch_live_catalog_index(_OPENROUTER_CATALOG_URL, timeout, _urlopen_model_catalog_request)
     if live is None:
-        if previous:
-            defer_openrouter_recheck()
+        if snapshot is not None:
+            defer_openrouter_recheck(snapshot.saved)
         return CuratedFallbackModels(previous or fallback)
     live_items, live_by_id = live
 
@@ -1711,10 +1713,7 @@ def _static_catalog(normalized: str, fetcher: Any) -> list[str]:
     rows = _chat_catalog_rows(_drop_delisted_opencode_models(normalized, rows))
     # A provider whose live source declined is serving a placeholder; one without any live source is
     # serving its authoritative catalog. Mark last: the merges above return plain lists.
-    from providers import get_provider_profile
-    profile = get_provider_profile(normalized)
-    lists_models = getattr(profile, "supports_model_listing", True) and getattr(profile, "auth_type", "") in {"api_key", "external_process"}
-    return CuratedFallbackModels(rows) if fetcher is not None or lists_models else rows
+    return CuratedFallbackModels(rows) if has_live_source(normalized, fetcher) else rows
 
 
 def provider_model_ids(provider: Optional[str], *, force_refresh: bool = False) -> list[str]:
@@ -1806,9 +1805,10 @@ def _spawn_swr_refresh(cache_key: str, refresh_fn=None) -> None:
 
     def _refresh() -> None:
         try:
+            before = _load_provider_models_cache().get(cache_key)
             entry = (refresh_fn or _default_refresh)()
             if not entry:
-                defer_recheck(cache_key)  # the provider didn't answer
+                defer_recheck(cache_key, before)  # the provider didn't answer
             else:
                 # _store_cache_entry re-reads under the write lock: the GUI read path spawns one of these
                 # per stale provider, so a plain load-modify-save would let concurrent warms drop rows.
@@ -2019,7 +2019,7 @@ def cached_provider_model_ids(
     # The live fetch returned nothing or degraded to the curated list: a same-fingerprint entry beats it.
     if _cache_entry_valid(entry, fp):
         if entry.get("recheck"):
-            defer_recheck(normalized)
+            defer_recheck(normalized, entry)
         return kept_rows(normalized, entry, force_refresh=force_refresh)
     return []
 
@@ -2028,13 +2028,12 @@ def clear_provider_models_cache(provider: Optional[str] = None) -> None:
     """Drop one provider's cache entry, or (``provider=None``) have every provider asked again. The
     latter backs ``/model --refresh`` and ``hermes model --refresh`` and keeps each last good list
     until its provider answers: a stopped endpoint must not lose its models to a refresh."""
+    global _probe_neg_cache, _deepinfra_catalog_neg_cache
     try:
         from hermes_cli.model_catalog import clear_fetch_backoff
         clear_fetch_backoff()  # a recovered catalog is fetched now, not after the offline backoff
-        # Native Ollama tags are keyed by root URL, not provider slug: clear them on every refresh.
-        _OLLAMA_LOCAL_MODELS_CACHE.clear()
-        _OLLAMA_LOCAL_PROBE_FAILURE_CACHE.clear()
-        _OLLAMA_LOCAL_PROBE_REACHABLE.clear()
+        forget_ollama_probes()
+        _probe_neg_cache, _deepinfra_catalog_neg_cache = {}, {}  # new: a probe under way fills the old ones
         # Provider-owned in-process memos (e.g. an external CLI's session catalog) must re-probe so a
         # fresh login shows on the next switch.
         from providers import list_providers
@@ -2061,7 +2060,7 @@ def clear_provider_models_cache(provider: Optional[str] = None) -> None:
             if _normalized_cache_slug(provider) == "openrouter":
                 openrouter_path.unlink(missing_ok=True)
         elif saved := _read_json_cache(openrouter_path):  # no manifest: read live, this list if offline
-            _write_json_cache(openrouter_path, {**saved, "manifest_at": None, "retry_at": None})
+            _write_json_cache(openrouter_path, {**saved, "manifest_at": None, **new_recheck()})
     except Exception:
         pass
 
@@ -2298,9 +2297,9 @@ def probe_api_models(
         candidates.append((alternate_base, True))
 
     tried: list[str] = []
-    _neg_key = _probe_neg_key(normalized)
+    _neg_key, _neg_cache = _probe_neg_key(normalized), _probe_neg_cache
     if _neg_key is not None:
-        _neg_seen = _probe_neg_cache.get(_neg_key)
+        _neg_seen = _neg_cache.get(_neg_key)
         if _neg_seen is not None and (time.monotonic() - _neg_seen) < _PROBE_NEG_TTL:
             return _probe_result(
                 None, normalized.rstrip("/") + "/models", normalized,
@@ -2340,7 +2339,7 @@ def probe_api_models(
             all_timed_out = all_timed_out and isinstance(cause, TimeoutError)
             continue
         if _neg_key is not None:
-            _probe_neg_cache.pop(_neg_key, None)
+            _neg_cache.pop(_neg_key, None)
         from hermes_cli.chat_catalog import note_catalog_item
 
         probed = []
@@ -2353,7 +2352,7 @@ def probe_api_models(
             alternate_base if alternate_base != candidate_base else normalized, is_fallback)
 
     if _neg_key is not None and all_timed_out:
-        _probe_neg_cache[_neg_key] = time.monotonic()
+        _neg_cache[_neg_key] = time.monotonic()
     return _probe_result(
         None, tried[0] if tried else normalized.rstrip("/") + "/models", normalized,
         alternate_base if alternate_base != normalized else None)
@@ -2403,10 +2402,11 @@ def _fetch_deepinfra_catalog(
     """Raw DeepInfra catalog list (chat, embed, image-gen, TTS, STT in one response), cached per base
     URL. A Bearer token is attached when available so user-scoped catalogs (private fine-tunes) show."""
     cache_key, url = _deepinfra_catalog_url()
+    neg_cache = _deepinfra_catalog_neg_cache
     if not force_refresh:
         if cache_key in _deepinfra_catalog_cache:
             return _deepinfra_catalog_cache[cache_key]
-        last_fail = _deepinfra_catalog_neg_cache.get(cache_key)
+        last_fail = neg_cache.get(cache_key)
         if last_fail is not None and (time.monotonic() - last_fail) < _DEEPINFRA_CATALOG_NEG_TTL:
             return None
 
@@ -2417,14 +2417,14 @@ def _fetch_deepinfra_catalog(
     try:
         payload = _get_json(url, timeout=timeout, headers=headers)
     except Exception:
-        _deepinfra_catalog_neg_cache[cache_key] = time.monotonic()
+        neg_cache[cache_key] = time.monotonic()
         return None
     data = payload.get("data")
     if not isinstance(data, list):
-        _deepinfra_catalog_neg_cache[cache_key] = time.monotonic()
+        neg_cache[cache_key] = time.monotonic()
         return None
     _deepinfra_catalog_cache[cache_key] = data
-    _deepinfra_catalog_neg_cache.pop(cache_key, None)
+    neg_cache.pop(cache_key, None)
     return data
 
 
@@ -2619,6 +2619,6 @@ def cached_fetch_api_models(
     # (non-empty only: an empty native row is not worth resurrecting over the generic fallback).
     if _cache_entry_valid(entry, fp):
         if recheck:
-            defer_recheck(cache_key)
+            defer_recheck(cache_key, entry)
         return _catalog(entry)
     return _chat_catalog_rows(live)
