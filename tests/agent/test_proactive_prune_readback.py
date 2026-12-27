@@ -61,6 +61,22 @@ def test_a_reused_call_id_keeps_the_older_results_own_original(tmp_path, monkeyp
     assert terminal_archive != archive and terminal_archive.read_text() == messages[3]["content"]
 
 
+def test_reused_pairing_id_does_not_point_new_output_at_an_earlier_readback(tmp_path, monkeypatch):
+    """A Responses call can carry its pairing ID separately from its item ID."""
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    archive = _own_archive(tmp_path)
+    messages = _readback_messages(json.dumps({"path": str(archive)}))
+    output = json.dumps({"output": "new terminal output\n" + "t" * 12_000, "exit_code": 0})
+    call, result = _round(0, output, name="terminal")
+    call["tool_calls"][0].update(id="fc_new", call_id="call_0")
+    messages[4:6] = [call, result]
+
+    pruned, count = _compressor().prune_tool_results_only(messages, current_tokens=100_000)
+    assert count == 2
+    assert _archive_path(pruned[3]["content"]) == archive
+    assert _archive_path(pruned[5]["content"]).read_bytes() == output.encode("utf-8")
+
+
 @pytest.mark.parametrize("case", ["lookalike_elsewhere", "missing_in_archive_dir", "relative", "nul"])
 def test_a_path_that_is_not_an_existing_archive_is_archived_normally(tmp_path, monkeypatch, case):
     """Only an existing file in this home's cache/pruned counts; anything else keeps its own archive."""

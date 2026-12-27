@@ -4,8 +4,11 @@ import json
 
 import pytest
 
-from agent.context_compressor import ContextCompressor, _PRUNE_MIN_CHARS, _summarize_tool_result, _is_summary_stub, _skill_view_failed
 from agent.compaction.stubs import fallback_tool_action
+from agent.context_compressor import (
+    ContextCompressor, _PRUNE_MIN_CHARS, _is_summary_stub, _skill_view_failed, _summarize_tool_result,
+    tool_calls_by_result,
+)
 from agent.tool_dispatch_helpers import make_tool_result_message
 from tools.results import ARCHIVE_POINTER_SEP
 
@@ -63,7 +66,7 @@ def test_missing_worker_result_keeps_the_rows_own_disposition(disposition, outco
     line = next(a for a in compressor._fallback_anchors(turns)["completed"] if "[write_file]" in a)
     assert line.endswith(f"[write_file] `a.py` {outcome}")
     turns[2] = {**row, "content": row["content"] + " " * _PRUNE_MIN_CHARS}
-    assert compressor._demote_tool_result_at(turns, 2, {"c1": ("write_file", json.dumps(args))}, _PRUNE_MIN_CHARS)
+    assert compressor._demote_tool_result_at(turns, 2, tool_calls_by_result(turns), _PRUNE_MIN_CHARS)
     assert turns[2]["content"] == f"[write_file] `a.py` {outcome}"
 
 

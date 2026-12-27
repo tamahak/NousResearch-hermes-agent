@@ -28,6 +28,7 @@ import logging
 import time
 from typing import TYPE_CHECKING, Any, Callable, Optional, Sequence
 
+from agent.compaction.attempt import ToolPosition, tool_result_positions
 from agent.compaction.stubs import _elision_marker, elide_middle
 from agent.model_metadata import estimate_messages_tokens_rough
 from persistence.workers.vocabulary import FALLBACK_PROBE_AT_MODEL_CONFIG_KEY
@@ -351,6 +352,8 @@ def typed_summary_messages(
     slices: Sequence[SampledSlice],
     is_real_user: Callable[[dict[str, Any]], bool],
     render_args: Callable[[str], str],
+    *,
+    positions: dict[int, ToolPosition] | None = None,
 ) -> list[dict[str, Any]]:
     """OpenAI-shape messages for the sampled ``slices`` (start index, display records) of ``turns``.
 
@@ -358,15 +361,13 @@ def typed_summary_messages(
     serializer's redact-and-cap for tool-call arguments. Synthetic harness user turns, orphaned tool
     results and elision markers become assistant text.
     """
+    if positions is None:
+        positions = tool_result_positions(turns)
     out: list[dict[str, Any]] = []
-    open_calls: list[str] = []
-
-    def _close_calls() -> None:
-        out.extend({"role": "tool", "tool_call_id": cid, "content": _NO_RESULT} for cid in open_calls)
-        open_calls.clear()
+    pending: dict[ToolPosition, dict[str, Any]] = {}
 
     def _text(role: str, text: str) -> None:
-        _close_calls()
+        pending.clear()
         if not text.strip():
             return
         if out and out[-1]["role"] == role and not out[-1].get("tool_calls"):
@@ -390,28 +391,30 @@ def typed_summary_messages(
                     _text("user", body)
                 else:
                     _text("assistant", body and "[INTERNAL CONTEXT]: " + body)
-            elif role == "tool" and msg.get("tool_call_id") in open_calls:
-                open_calls.remove(msg["tool_call_id"])
-                body = record.split("]: ", 1)[1] if record.startswith("[TOOL RESULT") else record
-                out.append({"role": "tool", "tool_call_id": msg["tool_call_id"], "content": body})
+            elif role == "tool" and (position := positions.get(index)) in pending:
+                result = pending.pop(position)
+                result["content"] = record.split("]: ", 1)[1] if record.startswith("[TOOL RESULT") else record
             # A record the sampler cut stays text: rebuilding its calls would undo the input cap.
             elif role == "assistant" and record == records[index] and any(isinstance(tc, dict) for tc in msg.get("tool_calls") or ()):
-                _close_calls()
+                pending.clear()
                 text = record.removeprefix("[ASSISTANT]: ").rsplit("\n[Tool calls:\n", 1)[0]
                 calls: list[dict[str, Any]] = []
-                for n, tc in enumerate(tc for tc in msg["tool_calls"] if isinstance(tc, dict)):
+                for n, tc in enumerate(msg["tool_calls"]):
+                    if not isinstance(tc, dict):
+                        continue
                     fn = tc.get("function") or {}
                     cid = str(tc.get("id") or f"call_{index}_{n}")
                     calls.append({"id": cid, "type": "function", "function": {
                         "name": fn.get("name") or "tool", "arguments": _call_arguments(render_args(fn.get("arguments") or ""))}})
-                    open_calls.append(cid)
+                    pending[index, n] = {"role": "tool", "tool_call_id": cid, "content": _NO_RESULT}
                 out.append({"role": "assistant", "content": text, "tool_calls": calls})
+                # Reserve in call order. A sampled gap leaves a placeholder, even if the ID is reused later.
+                out.extend(pending.values())
             else:
                 _text("assistant", record.removeprefix("[ASSISTANT]: "))
         cursor = start + len(shown)
     if cursor < len(turns):
         _gap(cursor, len(turns))
-    _close_calls()
     if out and out[0]["role"] != "user":
         out.insert(0, {"role": "user", "content": _CONVERSATION_START})
     if out and out[-1]["role"] == "user":  # the caller's pointer is a user message; keep roles alternating

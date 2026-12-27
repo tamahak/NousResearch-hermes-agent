@@ -27,6 +27,7 @@ import logging
 import re
 import sqlite3
 import threading
+from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any, Optional, cast
 # Re-exported API; in-tree callers import agent.compaction._feasibility directly (its docstring says why).
 from agent.compaction._feasibility import (
@@ -99,16 +100,43 @@ def _extract_tool_call_name_and_args(tool_call: Any) -> tuple[str, str]:
     return str(_tc_get(fn, "name") or "unknown"), str(_tc_get(fn, "arguments") or "")
 
 
-def _tool_calls_by_id(messages: list[dict[str, Any]]) -> dict[str, tuple]:
-    """Map ``tool_call_id -> (tool_name, raw_arguments)`` over every assistant tool call."""
-    out: dict[str, tuple] = {}
-    for msg in messages:
-        if msg.get("role") != "assistant":
+ToolPosition = tuple[int, int]  # assistant row, slot in tool_calls
+
+
+def tool_result_positions(messages: Sequence[dict[str, Any]]) -> dict[int, ToolPosition]:
+    """Bind results in transcript order, before another round can reuse a call ID."""
+    from session_rules.turns import tool_call_id_variants, tool_result_id_variants
+
+    latest: dict[str, tuple[int, int | None]] = {}
+    positions: dict[int, ToolPosition] = {}
+    for i, msg in enumerate(messages):
+        if not isinstance(msg, dict):
             continue
-        for tc in msg.get("tool_calls") or []:
-            fn = _tc_get(tc, "function", {})
-            out[_tc_get(tc, "id") or ""] = (_tc_get(fn, "name", "unknown"), _tc_get(fn, "arguments"))
-    return out
+        role = msg.get("role")
+        if role == "user":
+            latest.clear()
+        elif role == "assistant":
+            for slot, tc in enumerate(msg.get("tool_calls") or []):
+                for key in tool_call_id_variants(tc):
+                    # A shared alias shadows earlier rounds without identifying either parallel call.
+                    previous = latest.get(key)
+                    latest[key] = (i, None if previous and previous[0] == i else slot)
+        elif role == "tool":
+            ids = tool_result_id_variants(msg.get("tool_call_id"))
+            matches = [latest[key] for key in ids if key in latest]
+            newest = max((row for row, _ in matches), default=-1)
+            slots = {slot for row, slot in matches if row == newest and slot is not None}
+            if len(slots) == 1:
+                positions[i] = (newest, slots.pop())
+    return positions
+
+
+def tool_calls_by_result(messages: list[dict[str, Any]]) -> dict[int, tuple[str, str]]:
+    """The tool and arguments that produced each result, keyed by result row."""
+    return {
+        i: _extract_tool_call_name_and_args(messages[row]["tool_calls"][slot])
+        for i, (row, slot) in tool_result_positions(messages).items()
+    }
 
 
 def _collect_path_mentions(text: str, relevant_files: list[str], *, limit: int = 12) -> None:
@@ -403,7 +431,7 @@ def demote_stale_tail_tools(
     from agent.context_compressor import (
         SKILL_PRUNED_MARKER_PREFIX, _is_summary_stub, _result_failure_suffix, _rewritten, _skill_pruned_marker,
     )
-    from agent.compaction.skills import skill_view_names_by_call_id
+    from agent.compaction.skills import skill_view_names_by_result
 
     rounds_seen = 0
     protected: set[int] = set()
@@ -416,7 +444,7 @@ def demote_stale_tail_tools(
         protected.add(i)
     result = list(messages)
     demoted = 0
-    skills: dict[str, str] | None = None
+    skills: dict[int, str] | None = None
     for i in range(tail_start, len(messages)):
         msg = messages[i]
         content = msg.get("content")
@@ -425,8 +453,8 @@ def demote_stale_tail_tools(
         if len(content) < _LEAN_TAIL_DEMOTE_MIN_CHARS or SKILL_PRUNED_MARKER_PREFIX in content or _is_summary_stub(content):
             continue
         stub = _lean_recovery_stub(msg.get("tool_name") or "", len(content), session_id)
-        skills = skill_view_names_by_call_id(messages) if skills is None else skills
-        if (skill := skills.get(str(msg.get("tool_call_id") or ""))) and not _result_failure_suffix(content):
+        skills = skill_view_names_by_result(messages) if skills is None else skills
+        if (skill := skills.get(i)) and not _result_failure_suffix(content):
             stub += " " + _skill_pruned_marker(skill)
         result[i] = _rewritten(msg, stub)
         demoted += 1
@@ -1011,12 +1039,12 @@ def summary_view(
     are never pointers, stubs or dedup references (the summarizer's own input budget bounds them)."""
     if len(originals) != len(plan):
         return plan
-    calls = _tool_calls_by_id(originals)
+    calls = tool_calls_by_result(originals)
     window = [
         original if (original.get("role") == "tool"
-                     and calls.get(original.get("tool_call_id") or "", ("",))[0] not in _SUMMARY_KEEPS_PRUNED_FORM)
+                     and calls.get(i, ("",))[0] not in _SUMMARY_KEEPS_PRUNED_FORM)
         else pruned
-        for pruned, original in zip(plan[start:end], originals[start:end])
+        for i, (pruned, original) in enumerate(zip(plan[start:end], originals[start:end]), start)
     ]
     return [*plan[:start], *window, *plan[end:]]
 
@@ -1262,7 +1290,7 @@ class CompactionWindowMixin:
 
         if _archive_backend() is None:
             return plan, 0, [], 0
-        demoted, calls = list(plan), _tool_calls_by_id(plan)
+        demoted, calls = list(plan), tool_calls_by_result(plan)
         changed = 0
         for i in range(start, end):
             if self._demote_tool_result_at(demoted, i, calls, _PRUNE_MIN_CHARS):

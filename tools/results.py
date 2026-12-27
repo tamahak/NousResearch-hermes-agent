@@ -44,6 +44,7 @@ from pathlib import PurePath
 from typing import Any, Dict, NamedTuple
 from uuid import uuid4
 
+from agent.compaction.attempt import _SKILL_SAFETY_SUFFIX, tool_calls_by_result, without_skill_safety_rule
 from agent.model_metadata import CHARS_PER_TOKEN
 from session_rules.recovery import NO_EFFECT_TOOL_NAMES, tool_may_have_side_effect
 from agent.redaction.exact_stream import redact_exact_values
@@ -693,7 +694,6 @@ def has_archive_pointer(content: str) -> bool:
     (the pointer is the only way back to the body)."""
     if len(content) >= 2_000 or ARCHIVE_POINTER_SEP not in content:
         return False
-    from agent.compaction.attempt import without_skill_safety_rule  # health: allow PLC0415 -- tail imports results
     return _ARCHIVE_POINTER_RE.search(without_skill_safety_rule(content)) is not None
 
 
@@ -702,8 +702,6 @@ def _with_pointer(content: Any, display_path: str) -> Any:
     pointer = f"{ARCHIVE_POINTER_SEP}{display_path}"
     if isinstance(content, list):
         return [*content, {"type": "text", "text": pointer.strip(" —")}]
-    from agent.compaction.attempt import _SKILL_SAFETY_SUFFIX
-
     head, sep, rule = str(content).partition(_SKILL_SAFETY_SUFFIX)
     return f"{head}{pointer}{sep}{rule}"
 
@@ -738,23 +736,6 @@ def _readback_archive_path(tool_name: str, tool_args: str) -> str | None:
     return f"{PurePath(display_hermes_home()).as_posix()}/{PRUNED_SUBDIR}/{candidate.name}"
 
 
-def _calls_for_rows(messages: list[dict[str, Any]]) -> list[tuple[str, str]]:
-    """``(tool_name, raw_arguments)`` of the call each row answers, by row index: the nearest PRECEDING assistant
-    call with that id. A resumed history can repeat an id, and a whole-transcript map would hand an older result a
-    later call's arguments (a later archive read-back would then skip saving that result's own original)."""
-    from agent.context_compressor import _tc_get
-
-    seen: dict[str, tuple[str, str]] = {}
-    out: list[tuple[str, str]] = []
-    for msg in messages:
-        out.append(seen.get(str(msg.get("tool_call_id") or ""), ("unknown", "")) if isinstance(msg, dict) else ("unknown", ""))
-        if isinstance(msg, dict) and msg.get("role") == "assistant":
-            for tc in msg.get("tool_calls") or []:
-                fn = _tc_get(tc, "function", {})
-                seen[_tc_get(tc, "id") or ""] = (_tc_get(fn, "name", "unknown"), _tc_get(fn, "arguments"))
-    return out
-
-
 def archive_pruned_originals(
     messages: list[dict[str, Any]], pruned: list[dict[str, Any]], session_id: str,
 ) -> tuple[list[dict[str, Any]], list[str], int]:
@@ -764,7 +745,8 @@ def archive_pruned_originals(
     so the caller re-checks its reclaim gate and never commits a stub without a file behind it. A row
     that already names its archive is left as the prune made it: its original is on disk.
     """
-    call_at = _calls_for_rows(messages)
+    # A stale read_file match would reuse an old archive instead of saving this result.
+    call_at = tool_calls_by_result(messages)
     rows, written, reverted = list(pruned), [], 0
     for i, (original, replacement) in enumerate(zip(messages, pruned)):
         if (not isinstance(original, dict) or original.get("role") != "tool"
@@ -775,7 +757,7 @@ def archive_pruned_originals(
             continue
         text = body if isinstance(body, str) else json.dumps(body, ensure_ascii=False)
         call_id = str(original.get("tool_call_id") or "")
-        tool_name, tool_args = call_at[i]
+        tool_name, tool_args = call_at.get(i, ("unknown", ""))
         if (read_back := _readback_archive_path(tool_name, tool_args)) is not None:
             rows[i] = {**replacement, "content": _with_pointer(replacement.get("content"), read_back)}
             continue

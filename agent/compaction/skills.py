@@ -9,11 +9,13 @@ verbatim user quotes, the session-history recovery footer, the session-log instr
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Sequence
+from collections.abc import Sequence
 from typing import Any
 
 from agent.compaction.anchors import build_anchor_index
-from agent.compaction.attempt import _redact_compaction_text, _tc_get, is_demoted_stub
+from agent.compaction.attempt import (
+    _extract_tool_call_name_and_args, _redact_compaction_text, is_demoted_stub, tool_calls_by_result,
+)
 from agent.compaction.assembly import (
     _ACTIVE_TASK_MAX_CHARS,
     OLD_QUOTE_LABEL,
@@ -36,28 +38,26 @@ from session_rules.turns import _content_text_for_contains
 Message = dict[str, Any]
 
 
-def _skill_view_calls(messages: list[Message]) -> Iterator[tuple[int, str, str]]:
-    """Yield ``(message_index, tool_call_id, skill_name)`` for every ``skill_view`` call that names a skill."""
-    for i, msg in enumerate(messages):
-        if msg.get("role") != "assistant":
-            continue
-        for tc in msg.get("tool_calls") or []:
-            fn = _tc_get(tc, "function", {})
-            if _tc_get(fn, "name") != "skill_view":
-                continue
-            skill = _json_dict(_tc_get(fn, "arguments")).get("name")
-            if isinstance(skill, str) and skill:
-                yield i, str(_tc_get(tc, "id") or ""), skill
+def _viewed_skill(name: str, args: str) -> str:
+    skill = _json_dict(args).get("name") if name == "skill_view" else None
+    return skill if isinstance(skill, str) else ""
 
 
-def skill_view_names_by_call_id(messages: list[Message]) -> dict[str, str]:
-    """Map each ``skill_view`` tool-call id to the skill name it loaded."""
-    return {call_id: skill for _, call_id, skill in _skill_view_calls(messages)}
+def skill_view_names_by_result(messages: list[Message]) -> dict[int, str]:
+    """Map each ``skill_view`` result row to the skill it loaded."""
+    return {i: skill for i, call in tool_calls_by_result(messages).items() if (skill := _viewed_skill(*call))}
 
 
 def _skill_view_call_sites(messages: list[Message]) -> list[tuple[int, str]]:
     """``(message_index, skill_name)`` for every ``skill_view`` tool call, in transcript order."""
-    return [(i, skill) for i, _, skill in _skill_view_calls(messages)]
+    sites = []
+    for i, msg in enumerate(messages):
+        if msg.get("role") != "assistant":
+            continue
+        for tc in msg.get("tool_calls") or []:
+            if skill := _viewed_skill(*_extract_tool_call_name_and_args(tc)):
+                sites.append((i, skill))
+    return sites
 
 
 def format_user_quotes(heading: str, collected: Sequence[str], opening_only: bool = False) -> str:
@@ -79,16 +79,16 @@ def _collect_ghosted_skill_names(turns: list[Message]) -> list[str]:
     """Skills about to be lost in compaction, whatever their size: marked or plain ``skill_view`` stubs, raw
     ``skill_view`` bodies, and skills a ``/skill``, bundle or auto-load turn carried inline."""
     from agent.skill_commands import skills_loaded_by_scaffold
-    call_id_to_skill = skill_view_names_by_call_id(turns)
+    skills = skill_view_names_by_result(turns)
     names: list[str] = []
-    for msg in turns:
+    for i, msg in enumerate(turns):
         content = msg.get("content")
         text = _content_text_for_contains(content)
         names += _extract_pruned_skill_names(text)
         if msg.get("role") == "user":
             names += skills_loaded_by_scaffold(text)
         elif msg.get("role") == "tool" and not _skill_view_failed(content) and not is_demoted_stub(text):
-            names.append(call_id_to_skill.get(str(msg.get("tool_call_id") or ""), ""))
+            names.append(skills.get(i, ""))
     return [name for name in dict.fromkeys(names) if name]
 
 
