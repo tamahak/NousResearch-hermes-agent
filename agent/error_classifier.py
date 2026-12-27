@@ -1872,6 +1872,9 @@ def _body_of(exc: Any) -> Optional[dict]:
     if isinstance(body, dict):
         return body
     response = getattr(exc, "response", None)
+    if isinstance(response, dict):  # botocore ClientError
+        err = response.get("Error")
+        return {"error": {"message": err.get("Message")}} if isinstance(err, dict) else None
     try:
         json_body = response.json() if response is not None else None
     except Exception:
