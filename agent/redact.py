@@ -22,6 +22,7 @@ from agent.redact_connstr import _CONNSTR_SECRET_KEY_RE, _KV_CONNSTR_GATE_RE, _r
 from agent.redact_control_split import mask_control_split_tokens, mask_prefix_matches
 from agent.redact_db_url import _DSN_PW_PLACEHOLDER_RE, _is_userinfo_placeholder, redact_db_url_query_passwords
 from agent.redact_discord import _redact_discord_tokens
+from agent.redaction.cli_flags import mask_cli_flags
 from agent.redaction.field_dumps import _YAML_CFG_NAMES, redact_labelled_fields
 from agent.redaction.gates import (
     BASIC_PAIR_NAME_LITERALS, CLI_FLAG_LITERALS, CONNSTR_LITERALS, CONTAINER_CLI_LITERALS, COOKIE_LITERALS,
@@ -891,13 +892,13 @@ def _mask_token(token: str) -> str:
     """Mask a log token — 18-char floor, preserves 6 prefix / 4 suffix; empty → ``***``."""
     if not token:
         return "***"
-    return mask_secret(token, head=6, tail=4, floor=18)
+    return mask_secret(token, head=6, tail=4, floor=18, empty="***")
 
 
 # Output of an earlier pass: masking it again would erase the kind it keeps visible. Only a
 # value that IS a marker is skipped; ``***MyRealPass9`` or ``"«redacted:ghp_…» tail"`` still
 # carries cleartext. An unquoted ``[REDACTED PRIVATE KEY]`` reaches here cut at its space.
-_REDACTION_MARKER_RE = re.compile(r"\*{3}|«redacted(?::[^»\s]*|-secret)»|\[REDACTED(?: PRIVATE KEY\])?")
+_REDACTION_MARKER_RE = re.compile(r"\*{3}(?:\n⟨\+[0-9]+ blank lines⟩)?|«redacted(?::[^»\s]*|-secret)»|\[REDACTED(?: PRIVATE KEY\])?")
 
 
 def _is_redaction_marker(match: "re.Match[str]", value: str) -> bool:
@@ -927,7 +928,13 @@ def _mask_flag_value(match: "re.Match[str]", mask=None) -> str:
             return match.group(0)
         if _is_flag_path_reference(match.group("flag"), stripped):
             return match.group(0)
-    masked = (mask or _mask_token)(stripped)
+    if value[0] in "'\"" and value[-1] == value[0] and (breaks := value.count("\n")):
+        # A shortened head/tail mask would turn into a different mask on the
+        # gateway's second pass. Keep file-read sentinels and line boundaries.
+        marker = mask(stripped) if mask else "***"
+        masked = value[0] + marker + "\n" * breaks + value[-1]
+    else:
+        masked = (mask or _mask_token)(stripped)
     start = match.start("value") - match.start(0)
     end = match.end("value") - match.start(0)
     return match.group(0)[:start] + masked + match.group(0)[end:]
@@ -969,9 +976,9 @@ def _redact_cli_secrets(text: str, folded: FoldedText, mask=None) -> str:
 
     if "=" in text or " " in text:
         if folded.contains(text, CLI_FLAG_LITERALS) and _CLI_SECRET_FLAG_GATE.search(text):
-            text = _CLI_SECRET_FLAG_RE.sub(sub, text)
+            text = mask_cli_flags(_CLI_SECRET_FLAG_RE, text, sub, mask or _mask_token)
         if folded.contains(text, CONTAINER_CLI_LITERALS) and _CLI_LOGIN_GATE.search(text):
-            text = _CLI_LOGIN_P_RE.sub(sub, text)
+            text = mask_cli_flags(_CLI_LOGIN_P_RE, text, sub, mask or _mask_token)
     if ("," in text and folded.contains(text, CLI_FLAG_LITERALS + CONTAINER_CLI_LITERALS)
             and _CLI_SECRET_FLAG_GATE.search(text)):
         text = _CLI_SECRET_ARGV_RE.sub(sub, text)
