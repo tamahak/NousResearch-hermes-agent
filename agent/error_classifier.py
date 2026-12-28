@@ -1126,8 +1126,22 @@ def _moa_special_cases(c: _Ctx) -> Optional[Verdict]:
     return next((verdict for kind, verdict in typed if isinstance(c.error, kind)), None)
 
 
+# Anthropic's account walls share ``type: rate_limit_error`` with throttling; only
+# ``error.details.error_code`` tells them apart (platform.claude.com/docs/en/api/rate-limits). The spend
+# cap is org-wide until the 1st; missing credits bar one model. ``ramp_limit_exceeded`` is real throttling.
+_DETAIL_CODE_VERDICTS = {"enforced_spend_limit_reached": _V_BILLING, "credits_required": _V_MODEL_ENTITLEMENT}
+
+
+def _by_detail_code(c: _Ctx) -> Optional[Verdict]:
+    details = _error_obj(c.body).get("details")
+    verdict = _DETAIL_CODE_VERDICTS.get(str(details.get("error_code"))) if isinstance(details, dict) else None
+    return verdict or (_V_MODEL_ENTITLEMENT if "usage credits are required" in c.msg else None)
+
+
 def _by_error_code(c: _Ctx) -> Optional[Verdict]:
     """Structured error codes from the response body."""
+    if (detail := _by_detail_code(c)) is not None:
+        return detail
     # Request-validation failure as plain-text ``event: error`` SSE data behind
     # HTTP 200: retrying cannot succeed, a configured fallback still may.
     if c.code == PROVIDER_STREAM_NON_JSON_ERROR_CODE and "request validation failed:" in c.msg:
@@ -1425,6 +1439,8 @@ def _status_429(c: _Ctx) -> Verdict:
     # this handler always returns, so _by_error_code never sees the code.
     if c.code in _BILLING_ERROR_CODES:
         return _V_BILLING
+    if (detail := _by_detail_code(c)) is not None:
+        return detail
     # Z.AI/Zhipu reuse 429 for server-wide overload: back off on the same
     # key instead of burning the pool (#14038).
     if any(p in c.msg for p in _OVERLOADED_PATTERNS):
