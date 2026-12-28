@@ -4,6 +4,7 @@ import type { ReadableAtom } from 'nanostores'
 import type * as React from 'react'
 import { memo, useCallback, useId, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 
+import type { EditOutcome } from '@/app/session/hooks/use-prompt-actions/rewind'
 import type { SubmitTextOptions } from '@/app/session/hooks/use-prompt-actions/utils'
 import { sessionShouldHaveTranscript } from '@/app/session/hooks/use-session-actions/utils'
 import { Thread } from '@/components/assistant-ui/thread'
@@ -124,7 +125,7 @@ interface ChatViewProps extends Omit<React.ComponentProps<'div'>, 'onSubmit'> {
   onStartVoiceChat?: (said: string) => Promise<null | string>
   onSubmit: (text: string, options?: SubmitTextOptions) => Promise<boolean> | boolean
   onThreadMessagesChange: (messages: readonly ThreadMessage[]) => void
-  onEdit: (message: AppendMessage) => Promise<void>
+  onEdit: (message: AppendMessage) => Promise<EditOutcome>
   onReload: (parentId: string | null) => Promise<void>
   onRestoreToMessage?: (messageId: string, target?: { text?: string; userOrdinal?: number | null }) => Promise<void>
   onRetryResume: (sessionId: string) => void
@@ -140,7 +141,7 @@ interface ChatRuntimeBoundaryProps {
   busy: boolean
   children: React.ReactNode
   onCancel: () => Promise<void> | void
-  onEdit: (message: AppendMessage) => Promise<void>
+  onEdit: (message: AppendMessage) => Promise<EditOutcome>
   onReload: (parentId: string | null) => Promise<void>
   onThreadMessagesChange: (messages: readonly ThreadMessage[]) => void
   /** The owner the primary route names for the chat it mounts (absent: unknown). */
@@ -462,6 +463,24 @@ export function ChatRuntimeBoundary({
     ]
   )
 
+  // assistant-ui closes the inline editor as it sends. An edit refused before anything changed reopens
+  // it with the typed text, unless the reader left the chat or already opened that editor again.
+  async function submitEdit(message: AppendMessage): Promise<void> {
+    const refused = (await onEdit(message)) === false
+
+    if (!refused || view.$runtimeId.get() !== runtimeId || view.$storedId.get() !== storedId) {
+      return
+    }
+
+    const prompt = runtime.thread.getState().messages.find(row => row.id === message.sourceId && row.role === 'user')
+    const editor = prompt && runtime.thread.getMessageById(prompt.id).composer
+
+    if (editor && !editor.getState().isEditing) {
+      editor.beginEdit()
+      editor.setText(message.content.map(part => ('text' in part ? part.text : '')).join(''))
+    }
+  }
+
   const runtime = useIncrementalExternalStoreRuntime<ThreadMessage>({
     messageRepository: runtimeMessageRepository,
     isRunning: access.running,
@@ -480,7 +499,7 @@ export function ChatRuntimeBoundary({
     // already resolves its target against the live session store
     // (use-prompt-actions), never the display page, so the edit is correct;
     // sending one rewinds the live transcript and drops the page.
-    onEdit: whenWritable(!readOnly, onEdit),
+    onEdit: whenWritable(!readOnly, submitEdit),
     onCancel: isHistorical ? undefined : async () => onCancel(),
     onReload: whenWritable(!access.disabled, onReload)
   })
