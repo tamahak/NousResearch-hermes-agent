@@ -1610,6 +1610,8 @@ export interface DesktopConnectionUpdateResult {
   reason?: string
   detail?: string
   error?: string
+  // The run a URL machine started (or was already on), to follow it by. Absent on an older Hermes.
+  actionId?: string
 }
 
 /** Why Desktop will not update a machine itself (an SSH host gateway it attached to, or a macOS

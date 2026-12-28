@@ -1,4 +1,3 @@
-import { isGatewayReauthRequired } from '@hermes/shared'
 import { atom } from 'nanostores'
 
 import type { CronJob } from '@/types/cron'
@@ -32,44 +31,6 @@ export const $cronJobsFailedScope = atom('')
 // in flight (a background poll must not flash "no routines" over a known 401); only a published
 // list, a cache reset or a different scope clears it.
 export const $cronJobsLoadFailure = atom<null | { error: unknown; scope: string }>(null)
-
-const CRON_AUTH_ERROR_RE =
-  /(?:^|\b(?:HTTP|status|Error:)\s*)(401|403)(?::|\s|$)|\bUnauthorized\b|\bsession_expired\b|\bno_cookie\b|\binvalid_or_expired_session\b/i
-
-/** True when a `/api/cron/jobs` failure indicates an expired or rejected session (401/403). */
-export function isCronAuthError(error: unknown): boolean {
-  if (!error) {
-    return false
-  }
-
-  if (isGatewayReauthRequired(error)) {
-    return true
-  }
-
-  if (typeof error === 'object') {
-    const record = error as {
-      isReauthRequired?: unknown
-      needsOauthLogin?: unknown
-      status?: unknown
-      statusCode?: unknown
-    }
-
-    if (
-      record.needsOauthLogin === true ||
-      record.isReauthRequired === true ||
-      record.status === 401 ||
-      record.status === 403 ||
-      record.statusCode === 401 ||
-      record.statusCode === 403
-    ) {
-      return true
-    }
-  }
-
-  const message = error instanceof Error ? error.message : typeof error === 'string' ? error : ''
-
-  return CRON_AUTH_ERROR_RE.test(message)
-}
 
 export function getCronJobsSnapshotScope(): string {
   return $cronJobsSnapshotScope.get()

@@ -8,7 +8,7 @@ import { Codicon } from '@/components/ui/codicon'
 import { EmptyState } from '@/components/ui/empty-state'
 import type { CronJob, SessionInfo } from '@/hermes'
 import { useI18n } from '@/i18n'
-import { isCronAuthError } from '@/store/cron'
+import { isAuthRejection } from '@/lib/auth-rejection'
 import { $sessionListProfileScope, sidebarProfileForScope } from '@/store/profile'
 
 import { useJobFocus } from '../cron/use-job-focus'
@@ -154,7 +154,7 @@ function RoutinesStage({ actions, onCreate, onOpenSession, shown, source }: Rout
   }
 
   if (source.jobs.length === 0 && (Boolean(source.error) || retryingHere !== null)) {
-    const authFailed = source.error ? isCronAuthError(source.error) : retryingHere === 'auth'
+    const authFailed = source.error ? isAuthRejection(source.error) : retryingHere === 'auth'
 
     return (
       <div className="routines-detail">
