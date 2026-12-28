@@ -16,6 +16,10 @@ Three steps prepare what the summary model sees, in call order:
    output in ``role=tool`` messages, so text a tool printed can only ever arrive as tool output.
    The request carries no ``tools`` param; pairing is repaired so every call has exactly one result.
 
+The character cap is about 40K tokens of English, but Chinese, Japanese and Korean text is about one
+token per character, so ``_fit_summary_request`` re-samples a request whose estimate exceeds the
+summary model's window. A request that fits is sent exactly as sampled.
+
 The mixins read their limits from the compressor class (``_SUMMARY_INPUT_MAX_CHARS``,
 ``_SAMPLED_INPUT_SLICES``, ``_ANTI_THRASH_RECOVERY_SECONDS``) so subclasses and tests can
 override them.
@@ -43,6 +47,14 @@ SampledSlice = tuple[int, Sequence[str]]
 _FEASIBILITY_SKIP_MIDDLE_FRACTION = 0.10
 
 _RECORD_SEPARATOR = "\n\n"
+
+# Fitting a request to the window: rebuild rounds, the share of the room a rebuild aims for (the
+# sampler keeps other records, of another density), and the input a rebuild never goes below.
+_FIT_ROUNDS = 4
+FIT_MARGIN = 0.95
+_SUMMARY_INPUT_FLOOR_CHARS = 8_000
+# After the provider refused a request as too long: the most the transcript limit keeps for the retry.
+OVERFLOW_RETRY_RATIO = 0.5
 # One wording for every elided run of records, in the flattened transcript and in typed input,
 # so logs and tests read one format. ``first``/``last`` are 1-based and inclusive.
 _RECORDS_ELIDED = "...[records {first:,}-{last:,}: {elided:,} chars elided — recover via session_search]..."
@@ -178,14 +190,58 @@ class SummaryInputSamplingMixin:
 
     if TYPE_CHECKING:
         _SUMMARY_INPUT_MAX_CHARS: int
+        _previous_summary: Optional[str]
+        context_length: int
+        model: str
+        summary_model: str
+
+    # A separate summary model's window, as the feasibility probe resolved it; None: the main model
+    # summarizes, or the window is not known.
+    _aux_context_window: Optional[int] = None
+    _summary_model_fallen_back: bool = False
 
     # Lean-mode sampling slice count: 8 keeps slices ~20K chars at the 160K cap.
     _SAMPLED_INPUT_SLICES: int = 8
 
+    def _summary_window_tokens(self) -> Optional[int]:
+        """The window of the model about to summarize; None when a separate model's window is unknown."""
+        if not self._summary_model_fallen_back:
+            if self._aux_context_window:
+                return self._aux_context_window
+            if self.summary_model and self.summary_model != self.model:
+                return None
+        return self.context_length
+
+    def _fit_summary_request(
+        self, build: Callable[[Optional[int]], list[dict[str, Any]]], reserve: int, max_chars: Optional[int],
+    ) -> tuple[list[dict[str, Any]], int]:
+        """``build(max_chars)``, rebuilt smaller while its estimated tokens plus the ``reserve`` for the reply
+        exceed the summary model's window. Returns the messages and the character cap they were built with."""
+        messages, window = build(max_chars), self._summary_window_tokens()
+        cap = self._SUMMARY_INPUT_MAX_CHARS if max_chars is None else max_chars
+        if not window:
+            return messages, cap
+        for _ in range(_FIT_ROUNDS):
+            tokens = estimate_messages_tokens_rough(messages)
+            if tokens <= window - reserve:
+                break
+            cap = self._smaller_input_cap(messages, cap, FIT_MARGIN * (window - reserve) / tokens)
+            messages = build(cap)
+        return messages, cap
+
+    def _smaller_input_cap(self, messages: Sequence[dict[str, Any]], cap: int, ratio: float) -> int:
+        """The cap applies to the previous summary and to the transcript, each on its own: ``ratio`` of the
+        larger one (at most ``cap``), so a smaller cap always cuts something."""
+        sent = sum(len(m.get("content") or "") + sum(len(c["function"]["arguments"]) for c in m.get("tool_calls") or ())
+                   for m in messages)
+        previous = min(len(self._previous_summary or ""), cap)
+        return max(int(min(cap, max(previous, sent - previous)) * ratio), _SUMMARY_INPUT_FLOOR_CHARS)
+
     @classmethod
-    def _bound_summary_input(cls, content: str) -> str:
+    def _bound_summary_input(cls, content: str, max_chars: Optional[int] = None) -> str:
         """Cap total summarizer input, keeping head and tail and marking the omitted middle."""
-        if len(content) <= cls._SUMMARY_INPUT_MAX_CHARS:
+        cap = cls._SUMMARY_INPUT_MAX_CHARS if max_chars is None else max_chars
+        if len(content) <= cap:
             return content
         # Marker width can change with the omitted count; estimate, then rebuild once.
         omitted = len(content)
@@ -193,7 +249,7 @@ class SummaryInputSamplingMixin:
         marker = ""
         for _ in range(2):
             marker = _SUMMARY_INPUT_TRUNCATED.format(omitted=omitted)
-            remaining = max(cls._SUMMARY_INPUT_MAX_CHARS - len(marker), 0)
+            remaining = max(cap - len(marker), 0)
             head_chars = int(remaining * 0.45)
             tail_chars = remaining - head_chars
             omitted = max(len(content) - head_chars - tail_chars, 0)
@@ -214,9 +270,11 @@ class SummaryInputSamplingMixin:
     @classmethod
     def _sample_summary_records(
         cls, records: Sequence[str], slices_out: Optional[list[SampledSlice]] = None,
+        max_chars: Optional[int] = None,
     ) -> tuple[str, dict[str, int]]:
         """Sample complete serialized records while retaining the character bound.
-        ``slices_out`` receives the kept ``(start, display_records)`` runs for typed input.
+        ``slices_out`` receives the kept ``(start, display_records)`` runs for typed input; ``max_chars``
+        replaces the class cap.
 
         Returns the bounded transcript and record-level coverage counters for compression
         telemetry. `input_chars` counts raw serialized record content; `sampled_chars` counts the
@@ -225,6 +283,7 @@ class SummaryInputSamplingMixin:
         `omitted_chars = input_chars - sampled_chars` also covers truncated-away bytes.
         """
         separator = _RECORD_SEPARATOR
+        cap = cls._SUMMARY_INPUT_MAX_CHARS if max_chars is None else max_chars
         input_chars = sum(len(r) for r in records)
 
         def _coverage(sampled_chars: int, sampled_record_count: int) -> dict[str, int]:
@@ -239,7 +298,7 @@ class SummaryInputSamplingMixin:
             return "", _coverage(0, 0)
 
         total_len = input_chars + len(separator) * (len(records) - 1)
-        if total_len <= cls._SUMMARY_INPUT_MAX_CHARS:
+        if total_len <= cap:
             if slices_out is not None:
                 slices_out.append((0, list(records)))
             return separator.join(records), _coverage(input_chars, len(records))
@@ -247,7 +306,7 @@ class SummaryInputSamplingMixin:
         n = max(1, min(cls._SAMPLED_INPUT_SLICES, len(records)))
         marker_template = separator + _RECORDS_ELIDED + separator
         marker_len = len(marker_template.format(first=len(records), last=len(records), elided=total_len))
-        budget = max(cls._SUMMARY_INPUT_MAX_CHARS - marker_len * (n - 1), 1)
+        budget = max(cap - marker_len * (n - 1), 1)
         target = max(1, budget // n)
 
         # Oversized records are bounded to slice target with explicit intra-record truncation markers
@@ -291,7 +350,6 @@ class SummaryInputSamplingMixin:
         # (5-43% of the cap unused for 8-20K records). Spend the headroom on whole neighbouring
         # records, round-robin one record per slice per round so every region keeps an even share
         # (the newest slice grows backward, older slices grow forward) — never past cap.
-        cap = cls._SUMMARY_INPUT_MAX_CHARS
         rendered_len = len(_render(selected))
         grew = True
         while grew:
@@ -322,7 +380,7 @@ class SummaryInputSamplingMixin:
 
         # No overflow trim is needed: every slice holds <= `target` display chars (records are
         # pre-bounded to `target`), there are <= n-1 markers each <= `marker_len` (widths computed
-        # at their maxima), and n*target + (n-1)*marker_len <= _SUMMARY_INPUT_MAX_CHARS by
+        # at their maxima), and n*target + (n-1)*marker_len <= cap by
         # construction; the extension pass above only adds a record when the result stays <= cap.
         shown = [i for s, e in selected for i in range(s, e)]
         if slices_out is not None:
