@@ -69,6 +69,7 @@ def evaluate_command(command: str, env_type: str = "local") -> dict:
     from approval import gate as approval
     from approval import context as approval_context, floors as approval_floors
     from approval.detection import patterns as approval_detection
+    from approval.detection.inert_text import only_names_command
     # Sync config-persisted "always" patterns so the allowlist check below sees what the runtime
     # would see (load is read-only).
     try:
@@ -149,6 +150,7 @@ def evaluate_command(command: str, env_type: str = "local") -> dict:
 
     # 7. Dangerous-pattern detection → would prompt.
     is_dangerous, pattern_key, description = approval_detection.detect_dangerous_command(command)
+    is_dangerous = is_dangerous and not only_names_command(command, env_type)
     if is_dangerous and unread:
         return result(
             "ask-approval", rule=description,
