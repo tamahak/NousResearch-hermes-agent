@@ -77,7 +77,13 @@ export function useRoutineActions(source: RoutineSource): RoutineActions {
       )
 
       // A surface that closed meanwhile says nothing more about it.
-      if (triggerControllerRef.current === controller && run.started && run.value) {
+      if (triggerControllerRef.current !== controller || !run.started || !run.value) {
+        return
+      }
+
+      // A run stopped mid-flight already got its "cancelled" toast from Stop. A new last_run_at
+      // tells this run from an earlier stopped one.
+      if (run.value.last_status !== 'cancelled' || run.value.last_run_at === job.last_run_at) {
         notify({ kind: 'success', title: c.triggered, message: title(job) })
       }
     } catch (err) {

@@ -133,6 +133,15 @@ function renderPage(path = '/cron', { strict = false } = {}) {
 const heading = () => screen.getByRole('heading', { level: 1 })
 const sheet = () => screen.getByRole('dialog')
 
+/** Run now, waited out until the trigger, the list refresh and any toast are through. */
+async function runNowAndSettle() {
+  const refreshes = api.getCronJobs.mock.calls.length
+
+  fireEvent.click(screen.getByRole('button', { name: copy.actions.runNow }))
+  await waitFor(() => expect(api.getCronJobs.mock.calls.length).toBeGreaterThan(refreshes))
+  await act(() => new Promise(resolve => setTimeout(resolve, 0)))
+}
+
 async function openNewRoutine() {
   fireEvent.click(screen.getByRole('button', { name: en.cron.newCron }))
 
@@ -515,6 +524,24 @@ describe('the Routines page', () => {
     expect(screen.getByText(/^The request timed out\./)).toBeTruthy()
     fireEvent.click(screen.getByRole('button', { name: copy.actions.retry }))
     await waitFor(() => expect(api.triggerCronJob).toHaveBeenCalledWith(failing.id, { profile: 'ops' }))
+  })
+
+  it.each([
+    ['says nothing more once Stop already cancelled the run', { last_run_at: 'now', last_status: 'cancelled' }, false],
+    ['confirms a run that finished', { last_run_at: 'now', last_status: 'ok' }, true],
+    ['confirms a run with no outcome yet, though the one before it was stopped', {}, true]
+  ])('%s after Run now', async (_name, outcome, confirmed) => {
+    const before = { ...brief, last_run_at: 'before', last_status: 'cancelled' } as CronJob
+
+    // The list never learns the outcome, as when another refresh overtakes this one.
+    $cronJobs.set([before, failing, paused])
+    api.getCronJobs.mockResolvedValue([before, failing, paused])
+    api.triggerCronJob.mockResolvedValue({ ...before, ...outcome })
+    selectRoutine({ id: brief.id, profile: 'default' })
+    renderPage()
+    await runNowAndSettle()
+
+    expect(vi.mocked(notify).mock.calls.some(([toast]) => toast.title === en.cron.triggered)).toBe(confirmed)
   })
 
   it('shows what the routine does beside when it runs and where results go', async () => {
