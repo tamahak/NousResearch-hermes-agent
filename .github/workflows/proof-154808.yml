@@ -1,0 +1,53 @@
+name: proof-154808 (temporary)
+on:
+  push:
+    branches: ['proof/b2-154808-macos']
+permissions:
+  contents: read
+jobs:
+  ab:
+    name: ${{ matrix.tree }} ${{ matrix.n }}
+    runs-on: macos-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        tree: [base, head]
+        n: [1, 2]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up the runtime
+        id: pm
+        uses: ./.github/actions/setup-pm
+        with:
+          extras: '[]'
+      - name: base tree
+        if: matrix.tree == 'base'
+        run: |
+          git fetch -q --depth 1 origin c21b91eb62209a25982acd9b8df80f0a973dde09
+          git show c21b91eb62209a25982acd9b8df80f0a973dde09:terminal_backends/local.py > terminal_backends/local.py
+          ! grep -q _signal_group_frozen terminal_backends/local.py
+      - name: real chat, Ctrl+C
+        timeout-minutes: 20
+        env:
+          PROBE_ROOT: ${{ runner.temp }}
+          PY: ${{ steps.pm.outputs.python-path }}
+        run: |
+          mkdir -p "$PROBE_ROOT/out"; echo "py=$PY"; ls "$HERMES_HOME/installs"
+          "$PY" .github/proof-154808/mac_stop.py "$PWD" "$PY" 40 "$PROBE_ROOT/out/r.json" "$PROBE_ROOT" "$HERMES_HOME/installs"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ${{ matrix.tree }}-${{ matrix.n }}
+          path: ${{ runner.temp }}/out
+      - name: Set up the tests
+        if: always() && matrix.n == 1
+        uses: ./.github/actions/setup-pm
+        with:
+          extras: '[]'
+          test-environment: 'true'
+      - name: PR test
+        if: always() && matrix.n == 1
+        continue-on-error: true
+        timeout-minutes: 12
+        run: scripts/run_tests.sh tests/terminal_backends/test_local_interrupt_next_command.py
