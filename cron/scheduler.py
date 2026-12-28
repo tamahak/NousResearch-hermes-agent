@@ -998,8 +998,7 @@ def _record_stale_release(job: dict, job_id: str, age: float, allowance: float, 
         "released; the job was skipping every fire with 'already running'",
         reason, name, job_id, age, allowance, future_state)
     _record_forced_release(job_id, name, age, allowance)
-    # Ledger already records how the run ended: mark_job_run here would clobber an honest
-    # ok status with a synthetic failure or double-write a failure.
+    # The ledger already records how the run ended. Leave its real outcome alone.
     if reason == "ledger-terminal":
         return
     # Age release may lack a ledger row, so last_error is how it surfaces. But a forced release
@@ -1013,8 +1012,10 @@ def _record_stale_release(job: dict, job_id: str, age: float, allowance: float, 
             name, job_id)
         return
     try:
-        mark_job_run(
-            job_id, False,
+        from cron.jobs import note_stale_inflight
+
+        note_stale_inflight(
+            job_id,
             f"Stale in-flight claim force-released after {age / 60:.1f}m "
             f"(allowance {allowance / 60:.1f}m); previous run never released "
             f"the scheduler in-flight guard")
@@ -4038,7 +4039,10 @@ def _process_due_job(job: dict, adapters, loop, verbose: bool) -> bool:
     """Run one due job via the shared ``run_one_job`` body."""
     # Claim only when the worker actually starts, so a queued lease can't expire first.
     try:
-        claimed = claim_job_for_fire(job["id"], return_job=True)
+        claim_kwargs = {}
+        if "_expected_pending_slot" in job:
+            claim_kwargs["expected_pending_slot"] = job["_expected_pending_slot"]
+        claimed = claim_job_for_fire(job["id"], return_job=True, **claim_kwargs)
     except OSError as exc:
         store_health.note_unwritable(exc, f"skipped job '{job.get('name') or job['id']}'", "claim", [job])
         settle_unstarted_execution(
