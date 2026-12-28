@@ -45,6 +45,11 @@ export interface CanonicalSession {
   id?: string
   /** Compression-lineage tip — the live session a durable id currently maps to. */
   resolved_id?: string
+  /** Backend read state of the tip, shared by every client of this profile
+   *  (`last_read_at` watermark vs activity). Lets one device's read clear the
+   *  dot on the others and a reply that landed while closed paint here. */
+  unread?: boolean
+  last_read_at?: number | null
   last_active?: number
   message_count?: number
   live_message_count?: ProfileSessionPreview['live_message_count']

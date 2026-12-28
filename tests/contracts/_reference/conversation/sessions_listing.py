@@ -871,6 +871,9 @@ class SessionListingMixin:
             started_at=target["started_at"].timestamp(),
             last_active=activity_or_start(target),
             message_count=self._counter(scope, tip),
+            unread=target["last_read_at"] is not None
+            and (activity_or_start(target) or target["started_at"].timestamp()) > target["last_read_at"],
+            last_read_at=target["last_read_at"],
         )
 
     def roster_sessions(self, *, owner_user_id: Optional[str], owner: OwnerRule | None) -> RosterSessions:

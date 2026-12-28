@@ -97,6 +97,23 @@ describe('clearUnreadOnOpen', () => {
     expect(patch).not.toHaveBeenCalled()
   })
 
+  it('stamps a never-tracked row so the read reaches every device', async () => {
+    // `last_read_at: null` = the backend has never recorded a read watermark:
+    // opening it here must seed one, or other devices keep the legacy read
+    // state and a later reply never converges.
+    $sessions.set([row('a', { last_read_at: null, profile: 'p2', unread: false })])
+
+    await clearUnreadOnOpen('a')
+
+    expect(patch).toHaveBeenCalledWith('a', false, 'p2')
+  })
+
+  it('stamps a hidden Bot Chat by owner hint when no listed row exists', async () => {
+    await clearUnreadOnOpen('bot-chat', { connectionId: 'machine-b', profile: 'p2' })
+
+    expect(patch).toHaveBeenCalledWith('bot-chat', false, { connectionId: 'machine-b', profile: 'p2' })
+  })
+
   it('PATCHes read for an unread session, using its owning profile', async () => {
     $sessions.set([row('a', { profile: 'p2', unread: true })])
 

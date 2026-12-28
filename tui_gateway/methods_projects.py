@@ -411,7 +411,10 @@ def _project_tree_row(entry) -> dict:
         "input_tokens": s.input_tokens or 0, "output_tokens": s.output_tokens or 0,
         "actual_cost_usd": s.actual_cost_usd, "estimated_cost_usd": s.estimated_cost_usd, "model": s.model,
         "is_active": False, "cwd": s.cwd, "git_branch": s.git_branch, "git_repo_root": s.git_repo_root,
-        "project_id": s.project_id}
+        "project_id": s.project_id,
+        # Shared read state the sidebar paints from; without it, RPC-backed rows fall back
+        # to each client's device-local watermarks.
+        "unread": bool(entry.unread), "last_read_at": s.last_read_at}
 
 
 def _project_tree_inputs(

@@ -16,6 +16,7 @@ import {
   host,
   markSessionUnreadFinished,
   setBotChatUnreadOwners,
+  stampSessionReadOnServer,
   waitForBotChatReply
 } from '@hermes/plugin-sdk'
 
@@ -169,6 +170,19 @@ async function observeLiveRead(bot: RosterRow, chat: CanonicalSession) {
   }
 }
 
+/** The gateway's read watermark covers the Bot Chat tip's activity: another
+ *  device (or an earlier visit) has read it. An explicit `unread` or a missing
+ *  watermark (older gateway / never tracked) never counts. */
+function canonicalReadOnBackend(chat: CanonicalSession): boolean {
+  const readAt = chat.last_read_at
+
+  if (typeof readAt !== 'number' || readAt <= 0 || chat.unread === true) {
+    return false
+  }
+
+  return readAt >= (chat.last_active || 0)
+}
+
 /** A tab can focus the resolved tip without a roster click. Retire the
  * stable root marker only when both the session and its owner match. */
 export function bindRosterReads() {
@@ -181,12 +195,31 @@ export function bindRosterReads() {
       const key = botUnreadKey(bot)
       const chat = known.get(key)
       const connectionId = botUnreadConnection(bot)
+      const profile = botUnreadProfile(bot)
+      const focused = chat?.id ? isActivitySessionFocused(bot, chat) : false
+
+      // Backend read state is shared by every client. A watermark that covers
+      // the tip's activity retires this device's dot (read elsewhere); an
+      // unread flag with the chat closed lights it (a reply landed while this
+      // device was away) without needing this window's live turn edge. Runs for
+      // local bots too (no connection id), whose hidden chat has no listed row.
+      const canonical = bot.canonical_session
+      if (canonical?.id) {
+        if (canonicalReadOnBackend(canonical)) {
+          ackStoredSessionId(canonical.id, profile, connectionId)
+        } else if (canonical.unread === true && !focused) {
+          markSessionUnreadFinished(canonical.id, profile, connectionId)
+        } else if (focused && (canonical.unread === true || canonical.last_read_at === null)) {
+          // The user is looking at the chat: seed/advance the shared watermark
+          // so the reply does not stay unread on every other device.
+          void stampSessionReadOnServer(canonical.id, { connectionId, profile })
+        }
+      }
+
       if (!chat?.id || !connectionId) {
         continue
       }
 
-      const profile = botUnreadProfile(bot)
-      const focused = isActivitySessionFocused(bot, chat)
       const onRead = () => void observeLiveRead(bot, chat)
       const root = chat.id
       const onStart = () => {

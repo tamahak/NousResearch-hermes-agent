@@ -99,6 +99,7 @@ __all__ = [
     "normalize_activity_provenance",
     "parse_model_config",
     "sanitize_title",
+    "session_unread",
     "session_yolo_enabled",
     "workspace_key",
 ]
@@ -217,6 +218,15 @@ def is_automatic_end_reason(reason: object) -> bool:
 def is_explicit_close_reason(reason: Optional[str]) -> bool:
     """Whether the end stamp of an ended row is one ``reopen_if_explicitly_closed`` clears: not automatic, not compression, not a boundary (a ``None`` reason counts as explicit)."""
     return not is_automatic_end_reason(reason) and reason != END_REASON_COMPRESSION and reason not in BOUNDARY_END_REASONS
+
+
+def session_unread(session_row: Mapping[str, Any]) -> bool:
+    """Unread = activity postdates the ``last_read_at`` watermark (NULL = read; 0 = marked unread)."""
+    last_read = session_row.get("last_read_at")
+    if last_read is None:
+        return False
+    last_active = session_row.get("last_active") or session_row.get("last_activity_at") or session_row.get("started_at")
+    return float(last_active or 0) > float(last_read)
 
 
 def bound_activity_description(description: Optional[str]) -> str:
@@ -736,6 +746,10 @@ class RosterSession:
     started_at: float
     last_active: float
     message_count: int
+    #: The tip's backend read state (``last_read_at`` vs its activity): the shared
+    #: read watermark every client can reconcile its local unread dot against.
+    unread: bool = False
+    last_read_at: Optional[float] = None
 
 
 @dataclass(frozen=True, slots=True)

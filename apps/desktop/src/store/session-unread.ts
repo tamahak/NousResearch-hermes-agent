@@ -29,6 +29,7 @@ import { $focusedSessionIsTile, $focusedStoredSessionId } from './session-focus'
 import type { SessionOwnerScope } from './session-request-router'
 // Cycle (session-states imports this module): read these only inside functions.
 import { $focusedSessionState, $sessionTiles } from './session-states'
+import { clearUnreadOnOpen } from './session-unread-remote'
 import { pageHonorsLatestOrder } from './transcript-tail'
 import { isBrowserWindow, isSecondaryWindow } from './windows'
 
@@ -767,6 +768,13 @@ export function ackStoredSessionId(
     return
   }
 
+  const sessionId = storedSessionId
+  const wasMarked =
+    $unreadFinishedSessionIds.get().includes(sessionId) ||
+    Object.values($unreadFinishedMarkers.get()).some(ids => ids.includes(sessionId) || ids.includes(
+      connectionId && profileHint ? ownerUnreadId(sessionId, profileHint, connectionId) : sessionId
+    ))
+
   if (connectionId && profileHint) {
     storedSessionId = ownerUnreadId(storedSessionId, profileHint, connectionId)
   }
@@ -776,34 +784,40 @@ export function ackStoredSessionId(
 
   if (row) {
     ackSessionRow(row)
+  } else {
+    const profile = unlistedOwnerProfile(storedSessionId, hint)
+    const markers = $unreadFinishedMarkers.get()[profile]
 
-    return
-  }
+    if (markers) {
+      const next = markers.filter(id => id !== storedSessionId)
 
-  const profile = unlistedOwnerProfile(storedSessionId, hint)
-  const markers = $unreadFinishedMarkers.get()[profile]
+      if (next.length !== markers.length) {
+        ackLiveFinish(storedSessionId)
+        setMarkerBucket(profile, next)
+      }
+    }
 
-  if (markers) {
-    const next = markers.filter(id => id !== storedSessionId)
+    // Drop the transient dot for an unlisted (e.g. hidden Bot Chat) id once no
+    // profile still holds a marker for it — opening a compressed Bot Chat clears
+    // the live tip via markSessionRead, leaving its durable registry id stranded
+    // in $unreadFinishedSessionIds otherwise.
+    const stillMarked = Object.values($unreadFinishedMarkers.get()).some(ids => ids.includes(storedSessionId))
 
-    if (next.length !== markers.length) {
-      ackLiveFinish(storedSessionId)
-      setMarkerBucket(profile, next)
+    if (!stillMarked) {
+      const current = $unreadFinishedSessionIds.get()
+
+      if (current.includes(storedSessionId)) {
+        $unreadFinishedSessionIds.set(current.filter(id => id !== storedSessionId))
+      }
     }
   }
 
-  // Drop the transient dot for an unlisted (e.g. hidden Bot Chat) id once no
-  // profile still holds a marker for it — opening a compressed Bot Chat clears
-  // the live tip via markSessionRead, leaving its durable registry id stranded
-  // in $unreadFinishedSessionIds otherwise.
-  const stillMarked = Object.values($unreadFinishedMarkers.get()).some(ids => ids.includes(storedSessionId))
-
-  if (!stillMarked) {
-    const current = $unreadFinishedSessionIds.get()
-
-    if (current.includes(storedSessionId)) {
-      $unreadFinishedSessionIds.set(current.filter(id => id !== storedSessionId))
-    }
+  // The dot was lit here and the user has now seen it: retire the backend
+  // watermark too, so every other device converges. Only a real unread clears
+  // (never a poll-driven focus ack), and an owner hint is what reaches a
+  // hidden Bot Chat the listed rows do not contain.
+  if (wasMarked && (hint || row)) {
+    void clearUnreadOnOpen(sessionId, { connectionId, profile: hint || (row ? profileKeyForRow(row) : undefined) })
   }
 }
 
@@ -831,10 +845,14 @@ export function ackSessionWithOwnerHints(storedSessionId: null | string, explici
   const owner = (rawOwner ?? '').trim()
 
   if (owner) {
-    if (typeof explicitOwner === 'object' && explicitOwner?.ownerRoute?.connectionId) {
-      ackStoredSessionId(storedSessionId, owner, explicitOwner.ownerRoute.connectionId)
+    const connectionId = typeof explicitOwner === 'object' ? explicitOwner?.ownerRoute?.connectionId : undefined
+    if (connectionId) {
+      ackStoredSessionId(storedSessionId, owner, connectionId)
     }
     ackStoredSessionId(storedSessionId, owner)
+    // Reach every other device: stamp the backend watermark for listed rows the
+    // backend has never tracked and for hidden Bot Chats by owner hint.
+    void clearUnreadOnOpen(storedSessionId, { connectionId, profile: owner })
 
     return
   }
@@ -850,6 +868,10 @@ export function ackSessionWithOwnerHints(storedSessionId: null | string, explici
     ackStoredSessionId(storedSessionId, profile, hints[0].connectionId)
   }
   ackStoredSessionId(storedSessionId, profile)
+
+  if (profile) {
+    void clearUnreadOnOpen(storedSessionId, { connectionId: hints[0]?.connectionId, profile })
+  }
 }
 
 export interface AckAllSessionsReadOptions {
@@ -949,11 +971,26 @@ export function forgetSessionUnread(candidateIds: readonly (null | string | unde
   }
 }
 
+/** The gateway's read watermark is at/past this row's activity: another device
+ *  (or an earlier visit) has read it. `last_read_at` undefined (older gateway)
+ *  or `unread` explicitly set by the backend never counts. */
+function readOnBackend(row: SessionInfo): boolean {
+  const readAt = row.last_read_at
+
+  if (typeof readAt !== 'number' || readAt <= 0 || row.unread === true) {
+    return false
+  }
+
+  return readAt >= (row.last_active || row.started_at || 0)
+}
+
 /** Seed/refresh watermarks from freshly loaded lists: the SELECTED session
  *  tracks its live count (it's on screen — nothing there is unread), and a
  *  session never seen before seeds at its current count instead of lighting
- *  up green on first sight. Known, unselected rows are left alone — the gap
- *  between their watermark and live count IS the unread signal. */
+ *  up green on first sight. A row the gateway's read watermark already covers
+ *  (read on another device) is treated as read. Known, unselected rows are
+ *  left alone — the gap between their watermark and live count IS the unread
+ *  signal. */
 function ingestRows(rows: readonly SessionInfo[]): void {
   // Only the OWNING profile's row counts as on-screen: a same-id row in
   // another profile is a different session and keeps its unread gap.
@@ -974,13 +1011,15 @@ function ingestRows(rows: readonly SessionInfo[]): void {
     const profile = profileKeyForRow(row)
     const durableId = sessionPinId(row)
     const bucket = next?.[profile] ?? seen[profile]
+    const read = onScreen.some(s => s.profile === profile && isSelected(row, s.id)) || readOnBackend(row)
 
-    if (onScreen.some(s => s.profile === profile && isSelected(row, s.id))) {
+    if (read) {
       if (bucket?.[durableId] !== row.message_count) {
         write(profile, durableId, row.message_count)
       }
 
-      // Any lingering explicit marker for the on-screen session is stale.
+      // Any lingering explicit marker for a read session is stale — this is how
+      // a read on another device retires the dot here.
       const markers = $unreadFinishedMarkers.get()[profile]
 
       if (markers) {
