@@ -72,6 +72,35 @@ describe('detectArtifact', () => {
     expect(detection?.title).toBe('server.py')
   })
 
+  it('keeps non-ASCII filename comments, so different files stay different artifacts', () => {
+    const body = longCode(60)
+      .replace(/export function/g, 'def')
+      .replace(/\{|\}/g, '')
+    const first = detectArtifact('python', `# données.py\n${body}`)
+    const second = detectArtifact('python', `# résumé.py\n${body}`)
+
+    expect(first?.title).toBe('données.py')
+    expect(second?.title).toBe('résumé.py')
+    expect(artifactSlug(first!)).not.toBe(artifactSlug(second!))
+  })
+
+  it('keeps files apart whose names differ only by a vowel sign', () => {
+    const body = longCode(60)
+      .replace(/export function/g, 'def')
+      .replace(/\{|\}/g, '')
+    const first = detectArtifact('python', `# दिन.py\n${body}`)
+    const second = detectArtifact('python', `# दीन.py\n${body}`)
+
+    expect(artifactSlug(first!)).not.toBe(artifactSlug(second!))
+  })
+
+  it('derives whole non-ASCII declaration names', () => {
+    const body = longCode(60)
+
+    expect(detectArtifact('python', `def données():\n${body}`)?.title).toBe('données')
+    expect(detectArtifact('python', `def donnée_brute():\n${body}`)?.title).toBe('donnée_brute')
+  })
+
   it('never promotes prose-ish or terminal fences', () => {
     expect(detectArtifact('text', longCode(80))).toBeNull()
     expect(detectArtifact('diff', longCode(80))).toBeNull()
@@ -97,6 +126,20 @@ describe('artifactSlug', () => {
   it('handles empty/symbol-only titles', () => {
     expect(artifactSlug({ kind: 'code', language: 'ts', title: '!!!' })).toBe('code:ts:untitled')
   })
+
+  it('keeps combining marks, so names that differ only by a mark stay apart', () => {
+    const slug = (title: string) => artifactSlug({ kind: 'code', language: 'python', title })
+
+    expect(slug('दिन.py')).not.toBe(slug('दीन.py'))
+    expect(slug('donne\u0301es.py')).not.toBe(slug('donne-es.py'))
+    expect(slug('a\u0301.py')).not.toBe(slug('a.py'))
+  })
+
+  it('treats composed and decomposed spellings as one artifact', () => {
+    const slug = (title: string) => artifactSlug({ kind: 'code', language: 'python', title })
+
+    expect(slug('donne\u0301es.py')).toBe(slug('données.py'))
+  })
 })
 
 describe('artifactContentHash', () => {
@@ -115,5 +158,10 @@ describe('artifactDownloadName', () => {
     expect(artifactDownloadName('svg', 'svg', 'Org Chart')).toBe('Org-Chart.svg')
     expect(artifactDownloadName('code', 'typescript', 'buildDashboard')).toBe('buildDashboard.ts')
     expect(artifactDownloadName('code', 'unknownlang', '')).toBe('artifact.txt')
+  })
+
+  it('keeps combining marks in the file name', () => {
+    expect(artifactDownloadName('code', 'python', 'दिन.py')).toBe('दिन.py')
+    expect(artifactDownloadName('code', 'python', 'donne\u0301es.py')).toBe('données.py')
   })
 })
