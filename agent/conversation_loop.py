@@ -61,6 +61,7 @@ from agent.turn_response_check import check_api_response
 from agent.turn_response_intake import normalize_model_response
 from agent.turn_tool_round import run_tool_round
 from hermes_logging import set_session_context
+from tools.results import with_tool_result_notice
 from tools.skill_provenance import set_current_write_origin
 from agent.turn_surface_tools import request_tools
 from utils import base_url_host_matches
@@ -155,7 +156,7 @@ def _maybe_inject_run_budget_wrapup(agent: Any, messages: list[dict[str, Any]]) 
                 return False
             existing = msg.get("content", "")
             if isinstance(existing, str):
-                msg["content"] = existing + f"\n\n{RUN_BUDGET_WRAPUP_NOTICE}"
+                msg["content"] = with_tool_result_notice(msg, RUN_BUDGET_WRAPUP_NOTICE)
             else:  # multimodal content blocks — append a text block
                 try:
                     msg["content"] = [*(existing or []), {"type": "text", "text": RUN_BUDGET_WRAPUP_NOTICE}]
@@ -1491,6 +1492,8 @@ class _LoopState:
     truncated_tool_call_retries: int = 0
     truncated_response_parts: list[tuple[str, bool]] = field(default_factory=list)
     compression_attempts: int = 0
+    # Preflight and post-tool passes spend attempts without a provider rejection.
+    archive_retry_available: bool = True
     _last_preflight_pressure: Optional[int] = None
     # A provider overflow outweighs the rough-estimate calibration that defers preflight after
     # compaction: stays armed until the rebuilt request is below the threshold.

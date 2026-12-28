@@ -8,8 +8,8 @@ One module owns every way compaction shortens a tool result without an LLM:
   call + result into a ``[tool] …`` stub, plus the ``[SKILL_PRUNED: …]`` ghost-skill marker.
 - **The proactive prune** — ``ProactivePruneMixin`` (deterministic passes plus the in-place row commit,
   #124102), the pressure pass over the protected tail and the unread head/tail excerpt (#137105).
-- **Prune call sites** — after a tool round, at turn start on a cold cache, on a route change, and the
-  idle-chat offload.
+- **Prune call sites** — after a tool round, at turn start on a cold cache, on a route change, on
+  provider overflow, and the idle-chat offload.
 
 Origin-module (``agent.context_compressor``) symbols are read through ``_cc()`` at call time: it avoids
 the import cycle and keeps tests that patch ``agent.context_compressor.X`` effective. Nothing here imports
@@ -23,9 +23,12 @@ import logging
 import re
 from dataclasses import dataclass
 from functools import cache
-from typing import Any, Callable, Optional
+from typing import TYPE_CHECKING, Any, Callable, Optional, cast
 
 from agent.compaction.attempt import is_demoted_stub, without_skill_safety_rule
+
+if TYPE_CHECKING:
+    from agent.context_compressor import ContextCompressor
 
 # The elision-marker half is imported by light, widely used modules (tools/calls.py, the LSP reporter,
 # platform adapters, CLI helpers), so the heavy dependencies (message metadata, tool-result archives,
@@ -637,10 +640,25 @@ class ProactivePruneMixin:
         if before - sum(_estimate_msg_budget_tokens(m) for m in pruned_msgs) < min_reclaim:
             self._warn_reclamation_no_op("prune:reclaim_below_minimum", current_tokens, before=before)
             return messages, 0
-        # No information loss: every shortened result's original goes to disk first and its stub names the
-        # file; a result whose write fails stays whole, so the gate is re-checked on what is left.
+        return cast("ContextCompressor", self)._archive_and_commit_prune(
+            messages, pruned_msgs, pruned_count, current_tokens, before, min_reclaim,
+            cold_cache=cold_cache if account_as_cold is None else account_as_cold, accept=accept,
+        )
+
+    def _archive_and_commit_prune(
+        self: ContextCompressor, messages: list[dict[str, Any]], pruned_msgs: list[dict[str, Any]], pruned_count: int,
+        current_tokens: int | None, before: int, min_reclaim: int, *, cold_cache: bool = False,
+        accept: Optional[Callable[[list[dict[str, Any]]], bool]] = None,
+    ) -> tuple[list[dict[str, Any]], int]:
+        """Share the archive, held-row check and durable commit with provider overflow recovery."""
         from tools.results import archive_pruned_originals, discard_archives
         from agent.compaction.attempt import with_pruned_row_skill_safety_rule
+
+        session_db, session_id = getattr(self, "_session_db", None), getattr(self, "_session_id", "")
+        _estimate_msg_budget_tokens = _cc()._estimate_msg_budget_tokens
+        gate = self.proactive_prune_min_reclaim_tokens
+        # No information loss: every shortened result's original goes to disk first and its stub names the
+        # file; a result whose write fails stays whole, so the gate is re-checked on what is left.
         pruned_msgs, archives, unarchived = archive_pruned_originals(messages, pruned_msgs, session_id)
         pruned_msgs = with_pruned_row_skill_safety_rule(messages, pruned_msgs)
         pruned_count -= unarchived
@@ -659,7 +677,7 @@ class ProactivePruneMixin:
             if not accepted:
                 discard_archives(archives)
                 return messages, 0
-        if cold_cache if account_as_cold is None else account_as_cold:
+        if cold_cache:
             # Nothing to protect: keep the warm runway and credit the reclaim to the next warm gate.
             next_rearm_tokens, cold_credit = self._proactive_prune_rearm_tokens, self._proactive_prune_cold_credit + reclaimed
         else:  # Require a full trigger-sized regrowth before the next cache-breaking rewrite.
@@ -1289,6 +1307,46 @@ def run_proactive_prune(
 
     return _proactive_tool_result_prune(agent, agent.context_compressor, messages, current_tokens,
                                         effective_task_id=effective_task_id)
+
+
+def prune_for_overflow(agent: Any, messages: list, request_tokens: int, effective_task_id: Any) -> list:
+    """Retry with the same rows when archived tool results bring the request below preflight."""
+    from agent.context_compressor import ContextCompressor, _estimate_msg_budget_tokens
+    from agent.model_metadata import estimate_messages_tokens_rough
+    from agent.turn_interrupt_exit import is_interrupt_requested
+    from agent.compaction.turn.preflight_flow import _publish_tool_result_prune
+
+    engine = agent.context_compressor
+    if (type(engine) is not ContextCompressor or getattr(agent, "compression_checkpoint_required", False)
+            or "read_file" not in (getattr(agent, "valid_tool_names", None) or ())
+            or not engine._session_id or engine._session_id != agent.session_id
+            or engine._session_db is None or is_interrupt_requested(agent)):
+        return messages
+    # Carry over system, tool schemas and request-only injections. The outer preflight checks
+    # the rebuilt request again, including any changes since the provider rejected it.
+    original = estimate_messages_tokens_rough(messages)
+    overhead = max(0, request_tokens - original)
+    # The threshold already reserves output. Honor a tighter per-request cap separately.
+    input_limit = engine.context_length - max(0, int(getattr(agent, "max_tokens", 0) or 0))
+    budget = min(min(engine.threshold_tokens, input_limit) - overhead - 1, int(original * 0.95))
+    if budget <= 0:
+        return messages
+    try:
+        plan, count = engine._prune_old_tool_results(
+            messages, protect_tail_count=engine.protect_last_n, protect_tail_tokens=engine.tail_token_budget,
+        )
+        if not count or estimate_messages_tokens_rough(plan) > budget:
+            return messages
+        pruned, count = engine._archive_and_commit_prune(
+            messages, plan, count, request_tokens, sum(map(_estimate_msg_budget_tokens, messages)), 1,
+            accept=lambda rows: estimate_messages_tokens_rough(rows) <= budget,
+        )
+    except Exception:  # health: allow BLE001 -- optional recovery, fall back to the regular fenced compaction
+        logger.debug("Overflow archive unavailable, falling back to compaction", exc_info=True)
+        return messages
+    if not count:
+        return messages
+    return _publish_tool_result_prune(agent, messages, pruned, count, effective_task_id, overflow_reason="context_overflow")
 
 
 def turn_start_cold_prune(agent: Any, out: Any, effective_task_id: Any) -> None:

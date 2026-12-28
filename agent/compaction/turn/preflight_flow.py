@@ -1534,7 +1534,6 @@ def _proactive_tool_result_prune(
     tool iteration); the material stays in context for the checkpointed threshold compaction.
     """
     from agent.compaction.summary import accepts_keyword_argument
-    from agent.conversation_compression import _reset_read_dedup_caches
     if getattr(agent, "compression_checkpoint_required", False) is True:
         from agent.compaction.conversation_compression_checkpoint import (
             _prune_would_have_run, _record_checkpoint_gate_suppression,
@@ -1572,9 +1571,17 @@ def _proactive_tool_result_prune(
     # _DB_PERSISTED_MARKER, and on a stale in-place flag the helper could seed unpersisted rows.
     if not pruned_n or pruned_msgs is messages:
         return messages
-    from agent.compaction.ui.display import publish_prune
+    return _publish_tool_result_prune(agent, messages, pruned_msgs, pruned_n, effective_task_id)
 
-    publish_prune(agent, messages, pruned_msgs, pruned_n)
+
+def _publish_tool_result_prune(
+    agent: Any, messages: list, pruned_msgs: list, pruned_n: int, effective_task_id: Any, *, overflow_reason: str | None = None,
+) -> list:
+    """Notify consumers only after the session store accepted the rewrite."""
+    from agent.compaction.ui.display import publish_prune
+    from agent.conversation_compression import _reset_read_dedup_caches
+
+    publish_prune(agent, messages, pruned_msgs, pruned_n, overflow_reason=overflow_reason)
     if effective_task_id is not None:
         # A committed prune is a content-loss boundary like compaction: demoted skill_view / read_file
         # bodies survive only as one-line markers, so the repeat-read dedup must stop answering
