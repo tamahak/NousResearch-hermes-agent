@@ -99,7 +99,7 @@ def _new_real_agent(
     return agent, cc
 
 
-def _seed_running_worker(agent, cc, base_msgs: list[dict], *, prompt_tokens: int):
+def _seed_running_worker(agent, cc, base_msgs: list[dict], *, prompt_tokens: int, missed_band: bool = False):
     worker_started = threading.Event()
     allow_finish = threading.Event()
     summaries: list[bool] = []
@@ -113,9 +113,10 @@ def _seed_running_worker(agent, cc, base_msgs: list[dict], *, prompt_tokens: int
         return cc._with_summary_prefix(f"REAL-PREPARED-SUMMARY({len(turns)})")
 
     cc._generate_summary = summarise
-    agent.client.chat.completions.create.side_effect = [
-        _loop_response(prompt_tokens=prompt_tokens, content="turn0-done"),
-    ]
+    seed = _loop_response(prompt_tokens=prompt_tokens, content="turn0-done")
+    if missed_band:
+        seed.usage.prompt_tokens_details = SimpleNamespace(cached_tokens=prompt_tokens - 100)
+    agent.client.chat.completions.create.side_effect = [seed]
     with (
         patch.object(agent, "_persist_session"),
         patch.object(agent, "_save_trajectory"),
@@ -123,8 +124,11 @@ def _seed_running_worker(agent, cc, base_msgs: list[dict], *, prompt_tokens: int
     ):
         res0 = agent.run_conversation("turn 0 seed", conversation_history=base_msgs[1:])
     assert res0["completed"]
-    assert worker_started.wait(timeout=5.0), "production compaction-prepare worker never started"
-    assert cc.prepared_compaction._pending is not None
+    if missed_band:
+        assert cc.prepared_compaction._pending is None and not summaries
+    else:
+        assert worker_started.wait(timeout=5.0), "production compaction-prepare worker never started"
+        assert cc.prepared_compaction._pending is not None
     return res0, allow_finish, summaries
 
 
@@ -169,7 +173,45 @@ def _make_pending(
     return pending, thread
 
 
-def test_real_agent_matching_turn_bypasses_and_next_turn_adopts(tmp_path, monkeypatch):
+def test_large_paste_with_tools_compacts_inline_when_only_anchor_fits(tmp_path, monkeypatch):
+    base = _messages(24)
+    threshold = int(estimate_messages_tokens_rough(base) * 1.08)
+    agent, cc = _new_real_agent(
+        tmp_path, monkeypatch, context_length=threshold + 1650, threshold_tokens=threshold,
+    )
+    monkeypatch.setattr(agent, "_build_system_prompt", lambda *_a, **_kw: "You are helpful.")
+    agent.tools = [
+        {"type": "function", "function": {"name": f"search_{i}", "description": "search " * 22,
+                                          "parameters": {"type": "object", "properties": {}}}}
+        for i in range(15)
+    ]
+    monkeypatch.setattr("agent.prompt_cache_clock.cache_certainly_warm", lambda *_a, **_kw: True)
+    monkeypatch.setattr("tools.schemas.get_tool_definitions", lambda *_a, **_kw: agent.tools)
+    seed, release, summaries = _seed_running_worker(
+        agent, cc, base, prompt_tokens=int(threshold * 0.87), missed_band=True,
+    )
+    provider = agent.client.chat.completions.create
+    assert len(provider.call_args.kwargs.get("tools", [])) == 15
+    provider.reset_mock()
+    provider.side_effect = [_loop_response(prompt_tokens=3000, content="turn1-done")]
+    try:
+        with (
+            patch.object(agent, "_persist_session"),
+            patch.object(agent, "_save_trajectory"),
+            patch.object(agent, "_cleanup_task_resources"),
+        ):
+            result = agent.run_conversation("turn 1 fits " + "payload " * 600, conversation_history=seed["messages"])
+        assert result["completed"], result.get("final_response")
+        assert summaries == [False]
+        provider.assert_called_once()
+        assert len(provider.call_args.kwargs["tools"]) == 15
+        assert "payload " * 599 in str(provider.call_args.kwargs["messages"])
+    finally:
+        release.set()
+
+
+@pytest.mark.parametrize("missed_band", [False, True])
+def test_real_agent_matching_turn_bypasses_and_next_turn_adopts(tmp_path, monkeypatch, missed_band):
     """Real AIAgent + real PreparedCompaction worker: fitting Turn 1 reaches provider while
     worker is still blocked; Turn 2 splices the ready summary with zero duplicate billing."""
     base_msgs = _messages(24)
@@ -177,7 +219,12 @@ def test_real_agent_matching_turn_bypasses_and_next_turn_adopts(tmp_path, monkey
     agent, cc = _new_real_agent(
         tmp_path, monkeypatch, context_length=threshold * 3, threshold_tokens=threshold, max_tokens=1024,
     )
-    res0, allow_finish, summaries = _seed_running_worker(agent, cc, base_msgs, prompt_tokens=threshold + 200)
+    if missed_band:
+        monkeypatch.setattr("agent.prompt_cache_clock.cache_certainly_warm", lambda *_a, **_kw: True)
+    res0, allow_finish, summaries = _seed_running_worker(
+        agent, cc, base_msgs, prompt_tokens=int(threshold * 0.87) if missed_band else threshold + 200,
+        missed_band=missed_band,
+    )
 
     t1_seen: dict[str, bool] = {}
 
@@ -198,7 +245,7 @@ def test_real_agent_matching_turn_bypasses_and_next_turn_adopts(tmp_path, monkey
             patch.object(agent, "_save_trajectory"),
             patch.object(agent, "_cleanup_task_resources"),
         ):
-            res1 = agent.run_conversation("turn 1 fits " + ("payload " * 1200), conversation_history=res0["messages"])
+            res1 = agent.run_conversation("turn 1 fits " + ("payload " * (600 if missed_band else 1200)), conversation_history=res0["messages"])
         assert res1["completed"]
         assert t1_seen["worker_still_blocked"] is True
         assert t1_seen["has_summary"] is False
@@ -451,13 +498,22 @@ def test_tool_jump_prepares_only_after_local_relief_and_with_headroom(tmp_path, 
         wait_until(lambda: cc.prepared_compaction._pending is None, what="jump worker cleanup")
 
 
-def test_post_tool_path_defers_when_matching_pass_running(tmp_path, monkeypatch):
+@pytest.mark.parametrize("overflow", [None, "system", "prefill", "ephemeral"])
+def test_post_tool_path_defers_when_matching_pass_running(tmp_path, monkeypatch, overflow):
     """compress_after_tool_results defers synchronous compression while a matching pass runs."""
     base_msgs = _messages(24)
     threshold = int(estimate_messages_tokens_rough(base_msgs) * 0.9)
     agent, cc = _new_real_agent(
         tmp_path, monkeypatch, context_length=threshold * 3, threshold_tokens=threshold, max_tokens=1024,
     )
+    # Isolate scheduling from local projection, which can independently avoid a summary.
+    monkeypatch.setattr("agent.compaction.turn.preflight_flow._project_instead_of_summary",
+                        lambda _agent, _cc, messages, *_a, **_kw: messages)
+    large = "context " * 4500
+    if overflow == "prefill":
+        agent.prefill_messages = [{"role": "user", "content": large}]
+    if overflow == "ephemeral":
+        agent.ephemeral_system_prompt = large
     cc._session_id = "sess-pt"
     agent.session_id = "sess-pt"
     note_output_reserve(agent, 1024)
@@ -481,7 +537,7 @@ def test_post_tool_path_defers_when_matching_pass_running(tmp_path, monkeypatch)
                 messages=list(base_msgs),
                 system_message="You are helpful.",
                 user_message="run tool",
-                active_system_prompt="You are helpful.",
+                active_system_prompt=large if overflow == "system" else "You are helpful.",
                 conversation_history=list(base_msgs),
                 compression_attempts=0,
                 max_compression_attempts=3,
@@ -491,10 +547,9 @@ def test_post_tool_path_defers_when_matching_pass_running(tmp_path, monkeypatch)
                 effective_task_id="t1", turn_compaction_guard=TurnCompactionGuard(),
             )
         assert not verdict.end_turn
-        assert verdict.compression_attempts == 0
-        assert compress_calls == 0
+        assert verdict.compression_attempts == compress_calls == int(overflow is not None)
         assert len(verdict.messages) == len(base_msgs)
-        assert is_deferred_prepared_active(agent)
+        assert is_deferred_prepared_active(agent) is (overflow is None)
         warn_blocked.assert_not_called()
         proactive_prune.assert_not_called()
     finally:
@@ -694,6 +749,49 @@ def test_default_output_cap_that_fits_still_skips_the_wait(tmp_path, monkeypatch
     finally:
         allow_finish.set()
         wait_until(lambda: cc.prepared_compaction._pending is None, what="prepared worker cleanup")
+
+
+@pytest.mark.parametrize("case", ["display", "sidecar", "replay", "tools", "override", "router", "anthropic", "codex"])
+def test_deferral_prices_route_inputs_without_mutating_history(tmp_path, monkeypatch, case):
+    from copy import deepcopy
+
+    rows = _messages(24)
+    agent, cc = _new_real_agent(tmp_path, monkeypatch, context_length=12000, threshold_tokens=5000)
+    cc._session_id = agent.session_id = "projection"
+    large = "content " * 10000
+    if case in ("tools", "override"):
+        huge = deepcopy(agent.tools)
+        huge[0]["function"]["description"] = large
+        agent.request_overrides = {"extra_body": {"tools": huge if case == "override" else agent.tools}}
+        if case == "tools":
+            agent.tools = huge
+    elif case == "sidecar":
+        rows[1].update(content=large, api_content="short")
+    else:
+        agent.api_mode = {"anthropic": "anthropic_messages", "codex": "codex_responses"}.get(case, agent.api_mode)
+        rows[2].update({
+            "router": {"reasoning_details": [{"type": "reasoning.text", "text": large}]},
+            "replay": {"codex_reasoning_items": [{"type": "reasoning", "encrypted_content": large}]},
+        }.get(case, {"display_metadata": {"diff": large}}))
+    before = deepcopy(rows)
+    note_output_reserve(agent, 1024)
+    release = threading.Event()
+    _, thread = _make_pending(cc, rows, agent.session_id, release=release)
+    try:
+        from agent.turn_api_request import deferred_request_fits
+        from agent.turn_context import build_api_messages
+
+        expected = case not in ("router", "override")
+        assert defer_for_running_prepared(agent, rows, 5500) is expected
+        assert rows == before
+        agent._current_turn_timestamp = 0
+        outgoing, _ = build_api_messages(agent, rows, current_turn_user_idx=None,
+            ext_prefetch_cache=None, plugin_user_context=None, active_system_prompt=None)
+        payload = agent._build_api_kwargs(outgoing)
+        assert deferred_request_fits(agent, payload, 5500) is expected
+    finally:
+        release.set()
+        thread.join(timeout=5)
 
 
 def test_output_cap_is_reused_only_for_the_settings_it_was_sent_with(tmp_path, monkeypatch):
