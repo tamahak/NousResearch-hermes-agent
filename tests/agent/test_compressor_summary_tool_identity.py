@@ -46,3 +46,38 @@ def test_same_tool_called_twice_pairs_results_by_index(compressor):
 def test_result_without_a_serialized_call_keeps_id_and_name(compressor):
     turns = [{"role": "tool", "tool_call_id": "orphan-1", "name": "terminal", "content": "ok"}]
     assert "[TOOL RESULT orphan-1 terminal]: ok" in compressor._serialize_for_summary(turns)
+
+
+def test_shared_id_alone_never_borrows_a_call_number(compressor):
+    turns = [
+        {"role": "assistant", "tool_calls": [
+            _call("call_1|fc_a", "read_file", "{}"), _call("call_1|fc_b", "terminal", "{}"),
+        ]},
+        {"role": "tool", "tool_call_id": "call_1", "content": "ambiguous"},
+        {"role": "user", "content": "Continue"},
+        {"role": "tool", "tool_call_id": "fc_a", "content": "orphan"},
+    ]
+    text = compressor._serialize_for_summary(turns)
+    assert "[TOOL RESULT call_1]: ambiguous" in text
+    assert "[TOOL RESULT fc_a]: orphan" in text
+
+
+def test_parallel_results_keep_their_call_in_both_summary_formats(compressor):
+    turns = [
+        {"role": "user", "content": "Compare the files"},
+        {"role": "assistant", "tool_calls": [
+            _call("call_1|fc_a", "read_file", '{"path":"a"}'),
+            _call("call_1|fc_b", "read_file", '{"path":"b"}'),
+        ]},
+        {"role": "tool", "tool_call_id": "fc_b", "content": "second"},
+        {"role": "tool", "tool_call_id": "call_1|fc_a", "content": "first"},
+    ]
+    text = compressor._serialize_for_summary(turns)
+    assert "[TOOL RESULT #2 read_file]: second" in text
+    assert "[TOOL RESULT #1 read_file]: first" in text
+    with patch.object(compressor, "_call_summary_llm", return_value="Compared the files.") as summarize:
+        compressor._generate_summary(turns)
+    messages = summarize.call_args.args[0]
+    assert [(m["tool_call_id"], m["content"]) for m in messages if m["role"] == "tool"] == [
+        ("call_1|fc_a", "first"), ("call_1|fc_b", "second"),
+    ]

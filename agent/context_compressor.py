@@ -37,7 +37,8 @@ from agent.compaction.attempt import (
     _append_text_to_content, _authored_request_text, _bullets, _collect_path_mentions, _collect_paths_from_jsonish,
     _compact_fallback_turn, _content_length_for_budget, _estimate_msg_budget_tokens, _extract_tool_call_name_and_args,
     _last_assistant_index, _last_index_with_role, _memory_provider_section, _model_threshold_key_rank,
-    _pending_tool_round, _reasoning_details_text_chars, _redact_compaction_text, _tc_get, _tool_calls_by_id,
+    _pending_tool_round, _reasoning_details_text_chars, _redact_compaction_text, _tc_get,
+    ToolPosition, tool_calls_by_result, tool_result_positions,
     resolve_model_threshold, RAPID_REFILL_REASON, RefillWatch, CompactionWindowMixin, summary_tail_offset, summary_view,
     demote_stale_tail_tools, lean_tail_budget, lean_trigger_limit, is_demoted_stub, elide_keeping_skill_safety_rule,
     with_skill_safety_rule, without_skill_safety_rule, tail_cut_progress_floor,
@@ -65,7 +66,7 @@ from agent.compaction.skills import (
     _LEAN_SESSION_LOG_HEADING, _LEAN_SESSION_LOG_SECTION, _LEAN_USER_MESSAGES_HEADING, _PRUNED_SKILLS_SECTION_HEADING,
     _SKILL_PRUNE_RECENT_WINDOW, _SYNTHETIC_USER_ROW_PREFIXES, _build_anchor_index, _build_recovery_footer,
     _build_verbatim_user_section, _collect_ghosted_skill_names, _collect_protected_skill_names,
-    _reinject_pruned_skill_markers, _skill_view_call_sites, _synthetic_user_row, skill_view_names_by_call_id,
+    _reinject_pruned_skill_markers, _skill_view_call_sites, _synthetic_user_row, skill_view_names_by_result,
 )
 from agent.compaction.summary import (
     _TERMINAL_SUMMARY_FAILURES, _TRUNCATED_SUMMARY_MARKER, _classify_summary_failure,
@@ -74,7 +75,7 @@ from agent.compaction.summary import (
     StaleHeldHistory, _archive_watermark_for, _prune_stale_reasoning_replay, _strip_persistence_markers,
     drop_shadowed_checkpoints, salvage_grown_transcript, stamp_db_persisted_markers, EPISTEMIC_STANCE_RULE,
     UNVERIFIED_HYPOTHESES_SECTION, carried_task, label_records_before_summary, SummaryDispatchMixin,
-    SummaryGenerationMixin, format_tool_result_for_summary, render_tool_call_for_summary, render_tool_calls_for_summary,
+    SummaryGenerationMixin, format_tool_result_for_summary, render_tool_call_for_summary,
 )
 from agent.compaction.summary_input import (
     TYPED_TURNS_POINTER, PreLlmSkipMixin, SummaryInputSamplingMixin, typed_summary_messages,
@@ -1226,7 +1227,7 @@ class ContextCompressor(
 
     @staticmethod
     def _demote_tool_result_at(
-        result: list[dict[str, Any]], idx: int, call_id_to_tool: dict[str, tuple[str, str]],
+        result: list[dict[str, Any]], idx: int, calls: dict[int, tuple[str, str]],
         min_prune_chars: int, protected_skills: Optional[set[str]] = None,
     ) -> bool:
         """Replace the tool result at ``idx`` with a 1-line summary; True if modified.
@@ -1243,7 +1244,7 @@ class ContextCompressor(
             return new_msg is not None
         if not _is_demotable_text(content, min_prune_chars):
             return False
-        tool_name, tool_args = call_id_to_tool.get(msg.get("tool_call_id", ""), ("unknown", ""))
+        tool_name, tool_args = calls.get(idx, ("unknown", ""))
         if _is_protected_skill_row(tool_name, tool_args, protected_skills):
             return False
         result[idx] = {**msg, "content": _summarize_tool_result(tool_name, tool_args, content, msg.get("effect_disposition"))}
@@ -1269,7 +1270,7 @@ class ContextCompressor(
         if not messages:
             return messages, 0
         result = [m.copy() for m in messages]
-        call_id_to_tool = _tool_calls_by_id(result)
+        calls = tool_calls_by_result(result)
         prune_boundary = self._prune_boundary(result, protect_tail_count, protect_tail_tokens)
         # The pending tool round is output the model asked for and has not read yet: a stub makes it re-run the
         # call (side effects included) or answer blind. Passes 2-4 spare it, call args included, unless it alone
@@ -1289,7 +1290,7 @@ class ContextCompressor(
         unread = _pending_tool_round(result)
         pruned += sum(
             (self._demote_unread_at if i in unread else self._demote_tool_result_at)(
-                result, i, call_id_to_tool, min_prune_chars, protected_skills)
+                result, i, calls, min_prune_chars, protected_skills)
             for i in range(max(0, prune_boundary))
         )
         # Pass 3: retire image payloads inside the protected tail; re-sent embeds otherwise make
@@ -1298,7 +1299,7 @@ class ContextCompressor(
         pruned += _retire_stale_tool_result_images(result, spared=spared)
         if protect_tail_tokens is not None and protect_tail_tokens > 0 and result:
             pruned += self._pressure_demote_tail(
-                result, prune_boundary, protect_tail_tokens, call_id_to_tool, min_prune_chars, spared,
+                result, prune_boundary, protect_tail_tokens, calls, min_prune_chars, spared,
             )
         return result, pruned
 
@@ -1397,12 +1398,14 @@ class ContextCompressor(
     def _render_tool_call_for_summary(self, tc: Any, index: Optional[int] = None) -> str:
         return render_tool_call_for_summary(tc, self._render_tool_args_for_summary, index)
 
-    def _serialize_records_for_summary(self, turns: list[dict[str, Any]]) -> list[str]:
+    def _serialize_records_for_summary(
+        self, turns: list[dict[str, Any]], positions: dict[int, ToolPosition],
+    ) -> list[str]:
         """Serialize turns into labeled, redacted records with ``#N`` tool-call/result pairing."""
         # Lazy import: agent_runtime_helpers pulls heavy transitive imports.
         from agent.agent_runtime_helpers import strip_think_blocks
-        parts, call_index, call_count = [], {}, 0
-        for msg in turns:
+        parts, numbered_calls = [], {}
+        for i, msg in enumerate(turns):
             role = msg.get("role", "unknown")
             content = _voice_transcripts.user_row_content(msg)
             if isinstance(content, list):
@@ -1415,19 +1418,22 @@ class ContextCompressor(
             if len(content) > self._CONTENT_MAX:
                 content = elide_middle(content, self._CONTENT_HEAD, self._CONTENT_TAIL)
             if role == "tool":
-                parts.append(format_tool_result_for_summary(msg, call_index, content))
+                call = numbered_calls.get(positions.get(i))
+                parts.append(format_tool_result_for_summary(msg, call, content))
                 continue
-            if role == "assistant" and msg.get("tool_calls", []):
-                block, call_count = render_tool_calls_for_summary(
-                    msg["tool_calls"], self._render_tool_call_for_summary, call_index, call_count,
-                )
-                content += block
+            if role == "assistant" and (calls := msg.get("tool_calls")):
+                lines = []
+                for slot, tc in enumerate(calls):
+                    number = len(numbered_calls) + 1
+                    numbered_calls[i, slot] = (number, tc)
+                    lines.append(self._render_tool_call_for_summary(tc, number))
+                content += "\n[Tool calls:\n" + "\n".join(lines) + "\n]"
             parts.append(f"[{role.upper()}]: {content}")
         return label_records_before_summary(turns, parts)
 
     def _serialize_for_summary(self, turns: list[dict[str, Any]]) -> str:
         """Serialize turns into labeled, redacted text for the summarizer."""
-        return "\n\n".join(self._serialize_records_for_summary(turns))
+        return "\n\n".join(self._serialize_records_for_summary(turns, tool_result_positions(turns)))
 
     def _begin_compress_attempt(self, current_tokens: Optional[int], force: bool) -> dict[str, Any]:
         """Reset per-call result state (callers read it after compress()) and open telemetry."""

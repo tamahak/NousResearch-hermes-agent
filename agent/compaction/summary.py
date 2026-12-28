@@ -36,7 +36,7 @@ from agent.compaction.anchors import _LEAN_ANCHOR_HEADING
 from agent.compaction.attempt import (
     _bullets, _collect_path_mentions, _collect_paths_from_jsonish, _compact_fallback_turn,
     _extract_tool_call_name_and_args, _last_index_with_role, _memory_provider_section, _redact_compaction_text,
-    _tc_get, demote_stale_tail_tools, elide_keeping_skill_safety_rule,
+    _tc_get, demote_stale_tail_tools, elide_keeping_skill_safety_rule, tool_calls_by_result, tool_result_positions,
 )
 from agent.compaction.assembly import (
     AFTER_SUMMARY_LABEL,
@@ -82,8 +82,6 @@ from session_rules.turns import (
     _HISTORICAL_TASK_SECTION_RE,
     _MERGED_PRIOR_CONTEXT_HEADER,
     _SUMMARY_END_MARKER,
-    tool_call_id_variants,
-    tool_result_id_variants,
 )
 
 if TYPE_CHECKING:
@@ -781,16 +779,16 @@ def render_tool_call_for_summary(tc: Any, render_args: Callable[[Any], str], ind
 
 
 def format_tool_result_for_summary(
-    msg: dict[str, Any], call_index: dict[str, tuple[int, str]], content: str,
+    msg: dict[str, Any], matched: tuple[int, Any] | None, content: str,
 ) -> str:
     """Format a tool result record using ``#N <name>`` when its call ID pairs with an indexed call. The row's
     ``effect_disposition`` never reaches the summarizer, so an unfinished call states it in words."""
     call_id = str(msg.get("tool_call_id") or "")
     name = str(msg.get("name") or msg.get("tool_name") or "")
-    matched = next((call_index[v] for v in tool_result_id_variants(call_id) if v in call_index), None)
     call_name = ""
     if matched is not None:
-        num, call_name = matched
+        num, tc = matched
+        call_name = _tool_call_name(tc)
         label = f"#{num} {name or call_name}".rstrip()
     else:
         label = f"{call_id} {name}".strip()
@@ -798,23 +796,6 @@ def format_tool_result_for_summary(
     if disposition and (outcome := unfinished_outcome(name or call_name, content, disposition)) and outcome not in content:
         content += f"\n[{outcome}]"
     return f"[TOOL RESULT {label}]: {content}"
-
-
-def render_tool_calls_for_summary(
-    tool_calls: list[Any],
-    render_call: Callable[[Any, int], str],
-    call_index: dict[str, tuple[int, str]],
-    call_count: int,
-) -> tuple[str, int]:
-    """Render an assistant message's tool calls with sequential ``#N`` numbers and index all ID variants."""
-    rendered = []
-    for tc in tool_calls:
-        call_count += 1
-        call_name = _tool_call_name(tc)
-        for variant in tool_call_id_variants(tc):
-            call_index[variant] = (call_count, call_name)
-        rendered.append(render_call(tc, call_count))
-    return "\n[Tool calls:\n" + "\n".join(rendered) + "\n]", call_count
 
 
 class SummaryGenerationMixin:
@@ -863,23 +844,20 @@ class SummaryGenerationMixin:
         relevant_files: list[str] = []
         blockers: list[str] = []
         last_dropped_turns: list[str] = []
-        call_id_to_tool: dict[str, tuple[str, str]] = {}
+        calls = tool_calls_by_result(turns_to_summarize)
         for msg in turns_to_summarize:
             if msg.get("role") != "assistant":
                 continue
             for tc in msg.get("tool_calls") or []:
-                name, raw_args = _extract_tool_call_name_and_args(tc)
+                _, raw_args = _extract_tool_call_name_and_args(tc)
                 args = _redact_compaction_text(raw_args)
-                call_id = str(_tc_get(tc, "id") or "")
-                if call_id:
-                    call_id_to_tool[call_id] = (name, args)
                 if args:
                     try:
                         parsed = json.loads(args)
                     except Exception:
                         parsed = args
                     _collect_paths_from_jsonish(parsed, relevant_files)
-        for msg in turns_to_summarize:
+        for i, msg in enumerate(turns_to_summarize):
             role = msg.get("role", "unknown")
             source = _turns.user_row_provenance(msg, for_task=True) if role == "user" else None
             synthetic_user = source is not None and source.is_synthetic
@@ -908,8 +886,8 @@ class SummaryGenerationMixin:
                 elif text:
                     assistant_actions.append(text)
             elif role == "tool":
-                tool_name, tool_args = call_id_to_tool.get(str(msg.get("tool_call_id") or ""), ("unknown", ""))
-                tool_actions.append(fallback_tool_action(tool_name, tool_args, msg, text))
+                tool_name, tool_args = calls.get(i, ("unknown", ""))
+                tool_actions.append(fallback_tool_action(tool_name, _redact_compaction_text(tool_args), msg, text))
                 if re.search(r"\b(error|failed|exception|traceback|timeout|timed out|fatal)\b", text, re.IGNORECASE):
                     blockers.append(text[:500])
         return {
@@ -1184,7 +1162,8 @@ Summary generation was unavailable, so this is a best-effort deterministic fallb
         ))[:_MAX_PRUNED_SKILL_MARKERS]
         # Lean mode even-samples oversized input (one bounded request, never a second).
         if getattr(self, "tail_mode", "lean") == "lean":
-            records = self._serialize_records_for_summary(turns_to_summarize)
+            positions = tool_result_positions(turns_to_summarize)
+            records = self._serialize_records_for_summary(turns_to_summarize, positions)
             slices: list = []
             content_to_summarize, coverage = self._sample_summary_records(records, slices)
             self._record_summary_input_coverage(coverage)
@@ -1193,7 +1172,7 @@ Summary generation was unavailable, so this is a best-effort deterministic fallb
             typed_turns = typed_summary_messages(
                 turns_to_summarize, records, slices,
                 lambda m: self._is_real_user_turn(m) and not is_user_role_scaffolding(m),
-                self._render_tool_args_for_summary,
+                self._render_tool_args_for_summary, positions=positions,
             )
             content_to_summarize = TYPED_TURNS_POINTER
         else:
