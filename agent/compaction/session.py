@@ -351,6 +351,11 @@ class CompactionSession:
         self._initial_policy = policy
         self.policy = policy
 
+    def release_stated_window(self) -> None:
+        """Drop the clamp ``on_overflow`` made, once the host has read it: from there the engine's own
+        window decides. Kept, it outlived a model switch and shrank the next model's window."""
+        self.policy = self._initial_policy
+
     def reset(self) -> None:
         """Forget everything this session learned: latches, counters, and any stated window."""
         self.policy = self._initial_policy

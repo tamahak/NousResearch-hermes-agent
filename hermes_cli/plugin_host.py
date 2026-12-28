@@ -904,6 +904,15 @@ class PluginHost:
         for name, meta in (ref.get("methods") or {}).items():
             namespace[name] = _method_proxy(host, slot, name, meta, declared_return(base, name))
 
+        # The host decides overflow recovery on this session, and it cannot cross the wire: the proxy
+        # inherits the property together with its reset, over the window the plugin reports.
+        if "compaction_session" in live:
+            from agent.context_engine import ContextEngine
+
+            if base is ContextEngine:
+                live.remove("compaction_session")
+                namespace.pop("reset_compaction_session", None)
+
         def __getattribute__(self_: Any, name: str) -> Any:
             if name in live:
                 return host.obj_getattr(slot, name, declared_return(base, name))
