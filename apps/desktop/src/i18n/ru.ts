@@ -4301,6 +4301,7 @@ export const ruOverrides = {
         unknownDetail: 'Ответ не пришёл, поэтому действие, возможно, уже выполнено в приложении. Если оно что-то там меняет, проверьте это, прежде чем повторять.'
       },
       memoryWriteNoted: 'Запись в память отмечена',
+      imageGenerateFailed: 'Не удалось сгенерировать изображение',
       previewSummary: size => `Предпросмотр (всего ${size})`,
       previewSummaryUnknown: 'Показан предпросмотр',
       showAllOutput: 'Показать всё',

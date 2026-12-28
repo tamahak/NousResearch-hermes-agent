@@ -4667,6 +4667,7 @@ export interface Translations extends NoticeTranslations, BillingTranslations {
         unknownDetail: string
       }
       memoryWriteNoted: string
+      imageGenerateFailed: string
       previewSummary: (size: string) => string
       previewSummaryUnknown: string
       showAllOutput: string
