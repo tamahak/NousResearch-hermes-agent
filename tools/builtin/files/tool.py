@@ -16,7 +16,7 @@ import re
 import stat
 import threading
 import time
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 from functools import partial
 from pathlib import Path, PurePath, PurePosixPath
 from typing import Any, Optional
@@ -27,7 +27,7 @@ from tools.results import GUARDRAIL_REFUSAL_KEY, current_archive_path
 from tools.user_device.routes import current_machine_shell
 from tools.builtin.files.fuzzy import fuzzy_find_and_replace
 from tools.builtin.files.v4a import PATCH_SHAPE_ERROR, PatchShape, patch_shape
-from tools.builtin.files.batch import has_batch_edits, validate_batch
+from tools.builtin.files.batch import apply_batch, has_batch_edits, validate_batch
 from tools.builtin.files.binary import has_binary_extension, is_sqlite_database
 from tools.builtin.files.result_paths import ResultPaths
 from tools.skill_provenance import is_background_review
@@ -923,8 +923,21 @@ def _write_file_preview(path: str, content: str, task_id: str):
     return build
 
 
+def _batch_preview(target: str, edits: list[dict[str, str]], task_id: str) -> tuple[str, dict | None]:
+    """The whole batch as ``apply_batch`` will write it, or every edit as sent when it will be refused."""
+    old, new = ("\n".join(edit[key] for edit in edits) for key in ("old_string", "new_string"))
+    payload = new
+    if current := _current_text(target, task_id):
+        with suppress(ValueError):
+            old, new = current, apply_batch(current, edits)
+    return _write_guards._protected_instruction_preview(
+        f"patch ({len(edits)} edits)", target, payload, old=old, new=new, payload_label="replacement text",
+        context=_preview_context(target))
+
+
 def _patch_preview(path: str | None, old_string: str | None, new_string: str | None, patch: str | None,
-                   paths: list[str], task_id: str, replace_all: bool = False):
+                   paths: list[str], task_id: str, replace_all: bool = False,
+                   edits: list[dict[str, str]] | None = None):
     """Approval-prompt preview for a protected ``patch`` (#101655): the V4A patch as sent, or the
     find/replace as the edit engine's own matcher will apply it to the file."""
     def build() -> tuple[str, dict | None]:
@@ -933,6 +946,8 @@ def _patch_preview(path: str | None, old_string: str | None, new_string: str | N
             return _write_guards._protected_instruction_preview(
                 "patch", targets, patch, body=patch, patch=True, payload_label="full patch")
         target = _resolve_or_none(path or "", task_id) or path or ""
+        if has_batch_edits(edits):
+            return _batch_preview(target, edits or [], task_id)
         old, new = old_string or "", new_string or ""
         current = _current_text(target, task_id)
         if current:
@@ -1260,7 +1275,7 @@ def patch_tool(mode: str | None = None, path: str | None = None, old_string: str
     precheck_err = _write_precheck_error(
         _paths_to_check, _content_write_paths, task_id, cross_profile,
         _patch_preview(path, old_string, new_string, patch if shape is PatchShape.V4A else None, _paths_to_check,
-                       task_id, replace_all))
+                       task_id, replace_all, edits))
     if precheck_err:
         return tool_error(precheck_err)
     try:
