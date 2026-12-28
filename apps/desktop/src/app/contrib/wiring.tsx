@@ -79,6 +79,7 @@ import {
 import { $focusedStoredSessionId } from '@/store/session-focus'
 import { noteUserSessionOpen } from '@/store/session-open-intent'
 import { $sessionTiles, sessionOwnerOpenable } from '@/store/session-states'
+import { $sessionTabsEnabled } from '@/store/session-tabs'
 import { reportPendingUpdateRun } from '@/store/shared-metrics'
 import { usePortalShell } from '@/store/shell-variant'
 import { $archivedSessions } from '@/store/sidebar-archive'
@@ -730,7 +731,11 @@ export function ContribWiring({ children }: { children: ReactNode }) {
       const owner = options?.owner
       setWorkspaceScope('sessions')
 
-      if (options?.openTab && mainChatOccupied(activeSessionIdRef.current, $selectedStoredSessionId.get())) {
+      if (
+        options?.openTab &&
+        $sessionTabsEnabled.get() &&
+        mainChatOccupied(activeSessionIdRef.current, $selectedStoredSessionId.get())
+      ) {
         openNewSessionTabFor(openNewSessionTile, {
           cwd: path,
           ...(owner && { profile: owner.profile, route: newSessionOwnerRoute(owner) })

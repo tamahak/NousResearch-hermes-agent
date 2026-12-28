@@ -40,6 +40,7 @@ import { $activeProjectId, $projectTree, $startWorkSessionRequest, setActiveProj
 import type * as ProjectsStore from '@/store/projects'
 import { $activeSessionId, $selectedStoredSessionId } from '@/store/session'
 import { $userSessionOpenRevision, _resetUserSessionOpenForTests } from '@/store/session-open-intent'
+import { setSessionTabsEnabled } from '@/store/session-tabs'
 import { stubMenuDomApis } from '@/test/jsdom'
 import { makeSessionInfo } from '@/test/session-info'
 
@@ -203,6 +204,7 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  setSessionTabsEnabled(true)
   $contextMenu.set(null)
   cleanup()
   previewInterfaceMode(null)
@@ -515,6 +517,19 @@ describe('PortalAgentProjects New chat (HADESK-437)', () => {
 
     expect($startWorkSessionRequest.get()?.path).toBe('/srv/alpha')
     expect($userSessionOpenRevision.get()).toBeGreaterThan(previousRevision)
+  })
+
+  it.each([false, true])('uses main for the project + when tabs are disabled (Ctrl = %s)', ctrlKey => {
+    setSessionTabsEnabled(false)
+    projectWithPath()
+    $selectedStoredSessionId.set('open-chat')
+    const onNewSessionSplit = vi.fn()
+    renderProjectList({ onNewSessionSplit })
+
+    fireEvent.click(screen.getByRole('button', { name: 'New chat in Alpha' }), { ctrlKey })
+
+    expect(onNewSessionSplit).not.toHaveBeenCalled()
+    expect($startWorkSessionRequest.get()?.path).toBe('/srv/alpha')
   })
 
   it('opens the project New chat as a tab once main already holds a chat', () => {

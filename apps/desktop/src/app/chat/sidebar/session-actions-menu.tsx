@@ -79,6 +79,7 @@ import { $sessionColorOverrides, setSessionColorOverride } from '@/store/session
 import { ambientRequestFor } from '@/store/session-gone-latch'
 import { type SessionOwnerRoute, sessionOwnerRouteFromRow } from '@/store/session-request-router'
 import { $sessionStates, $sessionTiles, closeAllOpenSessionTiles, requestForOwnedSession } from '@/store/session-states'
+import { $sessionTabsEnabled } from '@/store/session-tabs'
 import { ackStoredSessionId } from '@/store/session-unread'
 import { $sessionListSpansProfiles } from '@/store/shell-policy'
 import { usePortalShell } from '@/store/shell-variant'
@@ -504,7 +505,7 @@ function sessionActionScope(
   }
 }
 
-/** The row menu always leads with this item; when the session is already a tab it stays in place,
+/** With tabs enabled the row menu leads with this item; when the session is already a tab it stays in place,
  *  disabled with the "Already open" hint so the rest of the menu never shifts. */
 function openInNewTabMenuItem({
   alreadyOpen,
@@ -583,6 +584,7 @@ function useSessionActions({
   const scopeProfile = useStoreSelector($apiRequestScope, scope => scope.profile)
   const scopeConnection = useStoreSelector($apiRequestScope, () => ambientOwnerConnectionId())
   const ambientOnly = useStore($sessionListSpansProfiles)
+  const tabsEnabled = useStore($sessionTabsEnabled)
   const portal = usePortalShell()
 
   const actionScope = sessionActionScope(ownerRoute, profile, ambientOnly, { connectionId: scopeConnection, profile: scopeProfile })
@@ -613,12 +615,12 @@ function useSessionActions({
 
   const spec = (partial: Omit<ActionItemSpec, 'onSelect'> & { onSelect: () => void }): ActionItemSpec => partial
 
-  // OPEN — where else this session can go. A row always leads with "Open in
+  // OPEN — where else this session can go. With tabs enabled a row leads with "Open in
   // new tab"; when the session is already a tab it stays first but disabled,
   // so the menu's order never shifts. A tab surface IS a tab already, so it
   // only offers the window hop (and its own Close, below).
   const openItems: ActionItemSpec[] = [
-    ...(surface === 'row'
+    ...(surface === 'row' && tabsEnabled
       ? [
           openInNewTabMenuItem({
             alreadyOpen: r.openInNewTabAlreadyOpen,
@@ -628,7 +630,7 @@ function useSessionActions({
             // Stack into the MAIN zone as a tab (center dock; the strip
             // sticky-shows on gain) — the door to the tab bar. Focuses first
             // if the session is already on screen.
-            onOpen: () => openSession(sessionId, () => undefined, 'tab', actionScope.workspace),
+            onOpen: () => openSession(sessionId, null, 'tab', actionScope.workspace),
             sessionId
           })
         ]
@@ -641,7 +643,7 @@ function useSessionActions({
             label: r.newWindow,
             onSelect: () => {
               triggerHaptic('selection')
-              openSession(sessionId, () => undefined, 'window', actionScope.workspace)
+              openSession(sessionId, null, 'window', actionScope.workspace)
             }
           })
         ]
