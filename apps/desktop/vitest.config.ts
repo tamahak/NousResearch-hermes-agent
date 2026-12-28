@@ -52,14 +52,15 @@ export function createUiTestProjects(
       execArgv: uiExecArgv,
       isolate: false,
       sequence: { shuffle: true },
-      // Keep padding and wrapping regressions observable instead of mocking the stylesheets away.
+      // Keep layout and typography regressions observable instead of mocking the stylesheets away.
       css: {
         include: [
           /status-stack\.css$/,
           /github-pr-link\.css$/,
           /linear-issue-link\.css$/,
           /portal-sidebar\.css$/,
-          /portal-controls\.css\?inline$/
+          /portal-controls\.css\?inline$/,
+          /redesign\/tokens\/index\.css\?inline$/
         ]
       },
       // Inline Radix packages and cmdk so Vite's `@radix-ui/react-focus-guards` alias
