@@ -180,10 +180,12 @@ def _truncate_head_tail(output: str, hide=None, at_least: int = 0) -> str:
     return truncate_middle(output, max(get_max_bytes(), at_least), hide or redact_terminal_output)
 
 
-def _failure_hint(command: str, returncode: int, output: str, exit_note) -> Optional[str]:
+def _failure_hint(command: str, returncode: int, output: str, exit_note, *, run_budget_timeout: bool = False) -> Optional[str]:
     """Recovery hints for well-known failure shapes (tools/terminal_hints.py);
     on rc=0, warn when a pipeline tail / `|| echo` may mask an upstream
     failure and the output carries strong failure indicators (advisory only)."""
+    if run_budget_timeout:
+        return "Command stopped at the run budget limit. Use the partial output to finish."
     with _quiet("failure hint"):
         from tools import terminal_hints
         if returncode == 0:
@@ -272,6 +274,7 @@ def finalize_foreground_result(
     *, command: str, result: dict, env: Any, env_type: str, effective_task_id: str,
     task_id: Optional[str], session_id: Optional[str], session_key: str,
     workdir: Optional[str], command_cwd: Optional[str], approval_note: Optional[str],
+    run_budget_timeout: bool = False,
 ) -> str:
     """Turn a raw ``env.execute`` result into the tool's JSON result string."""
     from tools.terminal_tool import record_session_cwd
@@ -307,7 +310,7 @@ def finalize_foreground_result(
     output = model_facing_output(command, output, returncode, effective_task_id, env_type, at_least=cut_length)
 
     exit_note = _interpret_exit_code(command, returncode)
-    failure_hint = _failure_hint(command, returncode, output, exit_note)
+    failure_hint = _failure_hint(command, returncode, output, exit_note, run_budget_timeout=run_budget_timeout)
     # cwd echo when the command changed directory (gated on the observation
     # flag so an interrupted command can't echo another session's cwd).
     changed_cwd = None
