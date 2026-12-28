@@ -56,7 +56,7 @@ import { $connection } from '@/store/session'
 import { createUpdateCheckLane, mapBackendCheck } from '@/store/updates-backend-check'
 import type { SourceUpdateChannel } from '@/store/updates-channel'
 import { runEverythingFanOut } from '@/store/updates-everything-fanout'
-import type { BackendUpdateCheckResponse, UpdateReceiptSummary } from '@/types/hermes'
+import type { BackendUpdateCheckResponse, UpdateActiveWorkUnit, UpdateReceiptSummary } from '@/types/hermes'
 
 /** Keyed per retired-channel revision: a new retirement (or a revision bump on
  *  the same channel) re-shows the notice, a plain re-check never does. */
@@ -86,10 +86,15 @@ const IDLE: UpdateApplyState = {
   log: []
 }
 
+/** Like IDLE, but no install ended here. */
+const STOPPED_FOR_WORK: UpdateApplyState = { ...IDLE, stage: 'activeWork' }
+
 export const $desktopVersion = atom<DesktopVersionInfo | null>(null)
 export const $desktopVersionScope = atom<string | null>(null)
 $desktopVersion.listen(info => $desktopVersionScope.set(info ? versionScopeKey() : null))
 export const $updateApply = atom<UpdateApplyState>(IDLE)
+/** Running work the last install stopped to show: Windows keeps Hermes closed until it ends. */
+export const $updateRunningWork = atom<readonly UpdateActiveWorkUnit[]>([])
 export const $updateChecking = atom<boolean>(false)
 export const $updateOverlayOpen = atom<boolean>(false)
 export const $updateStatus = atom<DesktopUpdateStatus | null>(null)
@@ -897,6 +902,31 @@ export function setBackendUpdateChannel(
   )
 }
 
+/** Show the work that stopped an install of the app update; the dialog's button then installs. */
+export function confirmRunningWork(work: readonly UpdateActiveWorkUnit[]): void {
+  $updateApply.set(STOPPED_FOR_WORK)
+  $updateRunningWork.set(work)
+  $updateOverlayTarget.set('client')
+  $updateOverlayOpen.set(true)
+}
+
+/** A failed install ends in the error view; one stopped for running work goes back to the dialog, which names it. */
+function settleFailedApply(result: DesktopUpdateApplyResult | undefined): void {
+  if (result?.error === 'active-work') {
+    confirmRunningWork(result.activeWork ?? [])
+
+    return
+  }
+
+  $updateApply.set({
+    ...$updateApply.get(),
+    applying: false,
+    stage: 'error',
+    error: result?.error ?? 'apply-failed',
+    message: result?.message ?? translateNow('updates.errorBody')
+  })
+}
+
 const CLOUD_OWNED: DesktopUpdateApplyResult = { ok: false, error: 'cloud-managed' }
 
 export async function applyUpdates(opts: DesktopUpdateApplyOptions = {}): Promise<DesktopUpdateApplyResult> {
@@ -917,6 +947,7 @@ export async function applyUpdates(opts: DesktopUpdateApplyOptions = {}): Promis
   }
 
   dismissNotification(UPDATE_TOAST_ID)
+  $updateRunningWork.set([])
   $updateApply.set({ ...IDLE, applying: true, stage: 'prepare', message: 'Starting update…' })
 
   try {
@@ -998,13 +1029,7 @@ export async function applyUpdates(opts: DesktopUpdateApplyOptions = {}): Promis
           title: translateNow('updates.allSetTitle')
         })
       } else {
-        $updateApply.set({
-          ...$updateApply.get(),
-          applying: false,
-          stage: 'error',
-          error: result?.error ?? 'apply-failed',
-          message: result?.message ?? translateNow('updates.errorBody')
-        })
+        settleFailedApply(result)
       }
     }
 
@@ -1823,6 +1848,12 @@ async function runEverythingUpdate(options?: ApplyEverythingOptions): Promise<vo
 }
 
 function ingestProgress(payload: DesktopUpdateProgress): void {
+  if (payload.stage === 'activeWork') {
+    $updateApply.set(STOPPED_FOR_WORK)
+
+    return
+  }
+
   const current = $updateApply.get()
   const entry = { stage: payload.stage, message: payload.message, at: payload.at }
   const log = [...current.log, entry].slice(-UPDATE_LOG_LINES)

@@ -33,6 +33,7 @@ import type {
   QuickEntrySubmitPayload,
   QuickEntrySubmitResult
 } from './store/quick-entry'
+import type { UpdateActiveWorkUnit } from './types/hermes'
 
 export {}
 
@@ -1193,10 +1194,14 @@ export type DesktopUpdateDirtyStrategy = 'abort' | 'stash' | 'force'
 
 export interface DesktopUpdateApplyOptions {
   dirtyStrategy?: DesktopUpdateDirtyStrategy
+  /** The user has seen the running work an `active-work` refusal named, and installs anyway. */
+  confirmActiveWork?: boolean
 }
 
 export interface DesktopUpdateApplyResult {
   ok: boolean
+  /** With error `active-work`: what this machine is running, which Windows would keep Hermes closed for. */
+  activeWork?: UpdateActiveWorkUnit[]
   /** False when the apply-time check found nothing to install. */
   updateAvailable?: boolean
   branch?: string
@@ -1246,6 +1251,9 @@ export type DesktopUpdateStage =
    *  changed — the user must update/reinstall the desktop app. Terminal,
    *  closeable; never claims the GUI was updated. (#45205) */
   | 'guiSkew'
+  /** Work that began during the download stopped the install. Nothing changed; the window that
+   *  started it asks the user. */
+  | 'activeWork'
   | 'error'
 
 export interface DesktopUpdateProgress {
@@ -1610,6 +1618,8 @@ export interface DesktopConnectionUpdateResult {
   reason?: string
   detail?: string
   error?: string
+  /** With reason `active-work`: what this device is running. */
+  activeWork?: UpdateActiveWorkUnit[]
 }
 
 /** Why Desktop will not update a machine itself (an SSH host gateway it attached to, or a macOS
