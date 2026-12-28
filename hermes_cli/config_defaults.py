@@ -1045,6 +1045,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "elevenlabs": {
             "voice_id": "pNInz6obpgDQGcFmaJgB",  # Adam
             "model_id": "eleven_multilingual_v2",
+            "collection_id": "",  # Optional collection filter for the voice dropdown only.
         },
         "openai": {
             "model": "gpt-4o-mini-tts",
