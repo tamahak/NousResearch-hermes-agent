@@ -333,6 +333,11 @@ export function isEditableTarget(target: EventTarget | null): boolean {
   )
 }
 
+/** A radio or checkbox: an input, but one that takes no text. */
+export function isChoiceInput(target: EventTarget | null): target is HTMLInputElement {
+  return target instanceof HTMLInputElement && (target.type === 'radio' || target.type === 'checkbox')
+}
+
 const INPUT_SAFE_ACTIONS = new Set([
   'composer.modelPicker',
   'composer.voice',
@@ -372,11 +377,16 @@ export function actionAllowedInInput(actionId: string, combo: string): boolean {
   // text navigation: a single primary modifier (⌘← line-start, Ctrl+PgUp,
   // ⌘⇧← selection) or bare Alt (⌥← word-jump). A chord that carries Alt on
   // top of a primary modifier (⌘⌥←, Ctrl+Alt+←) has no native text-editing
-  // meaning, so an explicitly rebound global action keeps firing while
+  // meaning, nor does Alt+Shift+arrow for an action that opts in, so such a
+  // global action keeps firing while
   // typing — the same shape as the shipped `mod+alt+t` tab-strip default.
   const hasPrimary = parts.includes('mod') || parts.includes('ctrl')
 
-  if (TEXT_NAVIGATION_KEYS.has(base) && !(hasPrimary && parts.includes('alt'))) {
+  const altChord =
+    parts.includes('alt') &&
+    (hasPrimary || (parts.includes('shift') && keybindActionAllowedInEditableTarget(actionId, combo)))
+
+  if (TEXT_NAVIGATION_KEYS.has(base) && !altChord) {
     return false
   }
 
