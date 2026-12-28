@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Optional, TypeVar
 
+from gateway.bridged_env import pre_load_env
 from gateway.config import UNAUTHORIZED_DM_BEHAVIORS, Platform, PlatformConfig, _coerce_dict, _dict_slot, _normalize_choice
 from hermes_cli.config_layers import read_yaml_layers
 
@@ -61,7 +62,11 @@ _BRIDGED_ALLOW_ALL_USERS = False
 
 
 def bridged_allow_all_users() -> Optional[str]:
-    """``os.environ['GATEWAY_ALLOW_ALL_USERS']`` when it is the bridge's own write, else None."""
+    """``os.environ['GATEWAY_ALLOW_ALL_USERS']`` when it is the bridge's own write, else None. During another
+    thread's load, the grant from before it: that load may still fail and take its own grant back."""
+    before = pre_load_env()
+    if before is not None:
+        return before[1]
     return os.environ.get("GATEWAY_ALLOW_ALL_USERS") if _BRIDGED_ALLOW_ALL_USERS else None
 
 
@@ -72,8 +77,13 @@ def _set_bridged_allow_all(owned: bool) -> None:
 
 def drop_bridged_env(env: dict) -> dict:
     """Remove the bridge-owned ``GATEWAY_ALLOW_ALL_USERS`` from a child-process env (operator-set stays)."""
-    if bridged_allow_all_users() is not None:
-        env.pop("GATEWAY_ALLOW_ALL_USERS", None)
+    key = "GATEWAY_ALLOW_ALL_USERS"
+    # Compare the copy with the same committed view used by plugin launches.
+    before = pre_load_env()
+    parent = before[0] if before is not None else os.environ
+    owned = before[1] is not None if before is not None else _BRIDGED_ALLOW_ALL_USERS
+    if owned or env.get(key) != parent.get(key):
+        env.pop(key, None)
     return env
 
 def _quick_commands_ok(value: Any) -> bool:
@@ -464,8 +474,10 @@ def bridge_core_env_settings(yaml_cfg: dict, platforms_data: dict) -> None:
     # presence-based readers treat any non-empty value as "auth configured".
     if not skip_env_bridge and (_BRIDGED_ALLOW_ALL_USERS or not os.getenv("GATEWAY_ALLOW_ALL_USERS")):
         record_yaml_env_prior("GATEWAY_ALLOW_ALL_USERS", functools.partial(_set_bridged_allow_all, _BRIDGED_ALLOW_ALL_USERS))
-        _BRIDGED_ALLOW_ALL_USERS = str(allow_all).lower() in {"true", "1", "yes"}
-        if _BRIDGED_ALLOW_ALL_USERS:
+        if str(allow_all).lower() in {"true", "1", "yes"}:
+            # Keep ownership true for the entire lifetime of the exported value,
+            # including concurrent child-env copies during revocation.
+            _BRIDGED_ALLOW_ALL_USERS = True
             os.environ["GATEWAY_ALLOW_ALL_USERS"] = "true"
             # The key was inert before it was bridged, so a forgotten line silently flips the
             # posture to open — name the grant source at startup.
@@ -475,6 +487,7 @@ def bridge_core_env_settings(yaml_cfg: dict, platforms_data: dict) -> None:
             )
         else:
             os.environ.pop("GATEWAY_ALLOW_ALL_USERS", None)
+            _BRIDGED_ALLOW_ALL_USERS = False
     seed_core_bridge_extra(yaml_cfg, platforms_data, set_env)
 
 
