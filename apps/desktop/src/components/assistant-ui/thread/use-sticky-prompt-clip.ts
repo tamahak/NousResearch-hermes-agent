@@ -25,6 +25,9 @@ const EDGE = '--sticky-prompt-edge'
 // composer, suppress the fade curtain so it never blacks out the narrow live strip.
 const MIN_EDGE_VISIBLE_PX = 144
 
+// For scrollTop writes after layout, whose scroll event re-clips only next frame.
+export const STICKY_PROMPT_CLIP_REMEASURE_EVENT = 'hermes:sticky-prompt-clip-remeasure'
+
 function findActivePrompt(visible: ReadonlySet<HTMLElement>, viewportTop: number, scale: number) {
   let activePrompt: HTMLElement | null = null
   let exclusionBottom = viewportTop
@@ -40,9 +43,11 @@ function findActivePrompt(visible: ReadonlySet<HTMLElement>, viewportTop: number
     }
 
     const promptRect = prompt.getBoundingClientRect()
-    const stickyTop = (Number.parseFloat(getComputedStyle(prompt).top) || 0) * scale
+    const { position, top } = getComputedStyle(prompt)
+    const stickyTop = (Number.parseFloat(top) || 0) * scale
 
-    if (promptRect.top > viewportTop + stickyTop + 1 || promptRect.bottom <= viewportTop) {
+    // Agent deliveries and process notes share the slot and its top inset, but are not sticky.
+    if (position !== 'sticky' || promptRect.top > viewportTop + stickyTop + 1 || promptRect.bottom <= viewportTop) {
       continue
     }
 
@@ -340,7 +345,9 @@ function observeStickyPromptClip(viewport: HTMLElement, content: HTMLElement, ed
     requestScrollFrame(viewport)
   }
 
-  const sizes = new ResizeObserver(schedule)
+  // Measure in the delivery, before paint: a resize can clamp scrollTop. Clip
+  // writes change no observed size, so this cannot loop.
+  const sizes = new ResizeObserver(measure)
 
   const intersections = new IntersectionObserver(
     entries => {
@@ -364,12 +371,14 @@ function observeStickyPromptClip(viewport: HTMLElement, content: HTMLElement, ed
   sizes.observe(viewport)
   sizes.observe(content)
   viewport.addEventListener('scroll', schedule, { passive: true })
+  viewport.addEventListener(STICKY_PROMPT_CLIP_REMEASURE_EVENT, measure)
   const unsubscribeZoom = window.hermesDesktop?.zoom?.onChanged?.(schedule)
 
   const dispose = () => {
     intersections.disconnect()
     sizes.disconnect()
     viewport.removeEventListener('scroll', schedule)
+    viewport.removeEventListener(STICKY_PROMPT_CLIP_REMEASURE_EVENT, measure)
     unsubscribeZoom?.()
     unsubscribeFrame()
 
