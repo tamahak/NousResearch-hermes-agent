@@ -1252,7 +1252,12 @@ def _sync_failover_system_message(agent, api_messages, active_system_prompt):
     if not isinstance(sp, str) or not sp:
         return active_system_prompt
     if api_messages and api_messages[0].get("role") == "system":
-        effective = (sp + "\n\n" + agent.ephemeral_system_prompt).strip() if agent.ephemeral_system_prompt else sp
+        effective = (
+            (sp + "\n\n" + agent.ephemeral_system_prompt).strip()
+            if agent.ephemeral_system_prompt
+            and not getattr(agent, "_ephemeral_suppressed_for_turn", False)
+            else sp
+        )
         if not _rewrite_system_content_blocks(api_messages[0], effective):
             api_messages[0]["content"] = effective
     return sp

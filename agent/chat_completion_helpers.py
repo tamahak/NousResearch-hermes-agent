@@ -2085,7 +2085,9 @@ def _iteration_summary_api_messages(agent, messages: list) -> list:
         api_messages.append(api_msg)
 
     effective_system = agent._cached_system_prompt or ""
-    if agent.ephemeral_system_prompt:
+    if agent.ephemeral_system_prompt and not getattr(
+        agent, "_ephemeral_suppressed_for_turn", False
+    ):
         effective_system = (effective_system + "\n\n" + agent.ephemeral_system_prompt).strip()
     if effective_system:
         api_messages = [{"role": "system", "content": effective_system}] + api_messages
