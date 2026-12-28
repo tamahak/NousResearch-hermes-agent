@@ -166,6 +166,83 @@ click_ref(ref('Delete')); print('then:', js("log.textContent"))
         assert "is gone" in out and "log:  ." in out and "then: B" in out, out
         assert re.search(r'new ref: [a-z]{5}\d+ button "Redraw"', out) and "\ngone: " not in out, out
 
+    @pytest.mark.parametrize("html, change, then", [
+        ("<button id=a aria-label='Delete Alice'>x</button>", "a.ariaLabel = 'Delete Bob'", "click"),
+        ("<label id=l for=a>Email</label><input id=a>", "l.textContent = 'Public comment'", "fill"),
+        ("<input id=a placeholder='Message Alice'>", "a.placeholder = 'Message Bob'", "fill"),
+        ("<div id=a contenteditable aria-label='Note on Alice'>old</div>", "a.ariaLabel = 'Note on Bob'", "fill"),
+        ("<input id=a aria-label=Email onfocus='a.ariaLabel = `Public comment`'>", "", "fill"),
+        ("<button id=a>Pay invoice 1001</button>", "a.textContent = 'Pay invoice 1002'", "click"),
+        ("<button id=a>Delete row 1</button><button>Delete row 2</button>", "a.textContent = 'Delete row 2'", "click"),
+        ("<button id=a>Yes</button>", "a.setAttribute('role', 'link')", "click"),
+        ("<button id=a>Pay $29.99</button>", "a.textContent = 'Pay $79.99'", "click"),
+        (f"<button id=a>{'Card ' * 20}Alice</button>", "a.textContent = a.textContent.replace('Alice', 'Bob')", "click"),
+        ("<button id=a>Pay 30 EUR</button>", "a.textContent = 'Pay 80 EUR'", "click"),
+        ("<label id=l><input id=a type=checkbox name=del><b id=t>Alice</b></label>", "t.textContent = 'Bob'", "click"),
+        ("<input id=a name=qty aria-label='Seats for Alice'><input name=qty aria-label='Seats for Bob'>", "a.ariaLabel = 'Seats for Bob'", "fill"),
+    ])
+    def test_a_ref_is_refused_once_the_page_uses_its_element_for_something_else(self, page, html, change, then):
+        out = page(f"""
+js({json.dumps("document.body.innerHTML = " + json.dumps(html + "<button>Other</button><p id=log></p>")
+               + "; for (const e of ['click', 'input']) a.addEventListener(e, () => log.textContent += 'hit');")})
+kept = re.search(r'^([a-z]{{5}}\\d+)', page_list(), re.MULTILINE)[1]
+js({json.dumps(change)})
+click_ref(re.search(r'^(\\w+) button .Other', page_list('Other'), re.MULTILINE)[1])  # its report says nothing of a change made before it
+act = lambda: click_ref(kept) if {then!r} == 'click' else fill_ref(kept, 'x')
+for _ in range(2):  # asking again is not a yes
+    try: act(); print('DONE')
+    except RuntimeError as e: print('refused:', e)
+print('log:', js("log.textContent"), '.')
+page_list(); act(); print('then:', js("log.textContent"), '.')
+""")
+        assert out["success"], out
+        assert "DONE" not in out["output"] and out["output"].count("is now") == 2 and "log:  ." in out["output"], out
+        assert "then: hit" in out["output"], out
+
+    @pytest.mark.parametrize("change, relist", [("b.textContent = 'Delete row 3'", ""), ("b.textContent = 'Delete row 1'", "page_list('Other')"), ("b.remove()", "")])
+    def test_rows_a_filtered_list_left_out_still_tell_a_row_apart(self, page, change, relist):
+        out = page("""
+js("document.body.innerHTML = `<button id=a onclick=\\"log.textContent='hit'\\">Delete row 1</button><button id=b>Delete row 2</button><p id=log></p>`")
+kept = re.search(r'^([a-z]{5}\\d+) button', page_list(find='row 1'), re.MULTILINE)[1]
+js("a.textContent = 'Delete row 2'; CHANGE"); RELIST
+try: click_ref(kept)
+except RuntimeError as e: print(e)
+print('log', js("log.textContent"), '.')
+""".replace("CHANGE", change).replace("RELIST", relist))
+        assert "is now button" in out["output"] and "log  ." in out["output"], out
+
+    @pytest.mark.parametrize("html, change, then", [
+        ("<button id=a>Cart (2)</button><button>Page 1</button>", "a.textContent = 'Cart (3)'", "click"),
+        ("<a id=a href='#c'>Cart</a>", "a.textContent = 'Cart 1'", "click"),
+        ("<button id=a>1 item</button>", "a.textContent = '1,204 items'", "click"),
+        ("<button id=a>Skip in 0:59</button>", "a.textContent = 'Skip in 0:58'", "click"),
+        ("<button id=a>Save  all</button>", "a.innerHTML = '\\n Save <b> all</b> '", "click"),
+        ("<label><input id=a type=checkbox>Dark</label>", "a.checked = true", "click"),
+        ("<button id=a aria-pressed=false>Mute</button>", "a.ariaPressed = 'true'; a.className = 'on'", "click"),
+        ("<input id=a aria-label=City value=Rome>", "a.value = 'Oslo'", "fill"),
+        ("<div id=a contenteditable>draft</div>", "a.textContent = 'another draft'", "fill"),
+        ("<input id=a placeholder=Email onfocus='a.placeholder = ``'>", "", "fill"),
+        ("<input id=a aria-label=City>", "a.setAttribute('role', 'combobox')", "fill"),
+        ("<label id=l for=a>Email (required)</label><input id=a onfocus='l.textContent = `Email`'>", "", "fill"),
+        ("<input id=a role=combobox aria-label=Destination onfocus='a.ariaLabel = `Destination, type to search`'>", "", "fill"),
+        ("<input id=a name=q placeholder='Search for shoes'>", "a.placeholder = 'Search for hats'", "fill"),
+        ("<button id=a>2 replies</button>", "a.textContent = '1 reply'", "click"),
+        ("<button id=a>Cart (2)</button><button id=b>Cart (2)</button>", "a.textContent = b.textContent = 'Cart (3)'", "click"),
+        ("<button id=a>1.2K likes</button>", "a.textContent = '1.3K likes'", "click"),
+        ("<button id=a>Show password</button>", "a.textContent = 'Hide password'", "click"),
+        ("<button id=a onclick='a.textContent = a.textContent == `Follow` ? `Following` : `Follow`'>Follow</button>", "a.click(); a.click()", "click"),
+    ])
+    def test_an_ordinary_change_of_the_same_control_keeps_its_ref(self, page, html, change, then):
+        out = page(f"""
+js({json.dumps("document.body.innerHTML = " + json.dumps(html + "<p id=log></p>")
+               + "; for (const e of ['click', 'input']) a.addEventListener(e, () => log.textContent += 'hit ');")})
+kept = re.search(r'^([a-z]{{5}}\\d+)', page_list(), re.MULTILINE)[1]
+js({json.dumps(change)}); js("log.textContent = ''")
+act = lambda: click_ref(kept) if {then!r} == 'click' else fill_ref(kept, 'x')
+act(); act(); print('log:', js("log.textContent"))
+""")
+        assert out["success"] and out["output"].count("hit") >= 2, out
+
     @pytest.mark.parametrize("html, why", [
         ("<input id=a value=Alice><input id=b value=old aria-label=B style='display:none'>", "not visible"),
         ("<input id=a value=Alice><input id=b value=old aria-label=B onfocus='a.focus()'>", "did not keep the focus"),
