@@ -463,24 +463,51 @@ def resolve_invoke_tool_executor(agent, function_name: str) -> Optional[InlineTo
     if function_name in INVOKE_TOOL_PRE_MEMORY_MANAGER_NAMES:
         return INLINE_TOOL_EXECUTORS[function_name]
     if is_memory_provider_tool(agent, function_name):
-        return lambda agent, args, ctx: agent._memory_manager.handle_tool_call(
-            function_name, args,
-            caller_gsk=(getattr(agent, "_gateway_session_key", "") or ""),
-        )
+        return lambda target_agent, args, ctx: dispatch_memory_provider_tool(target_agent, function_name, args)
     if function_name == "message_agent":
         return None
     return INLINE_TOOL_EXECUTORS.get(function_name)
 
 
-def is_memory_provider_tool(agent, function_name: str) -> bool:
-    """``function_name`` is served by the agent's memory provider (both paths, before the registry)."""
+def _agent_owns_memory_provider_tool(agent: Any, function_name: str) -> bool:
     memory_manager = getattr(agent, "_memory_manager", None)
     if not memory_manager:
         return False
+    has_tool = getattr(memory_manager, "has_tool", None)
+    if not callable(has_tool):
+        return False
     claimed = getattr(agent, "_memory_provider_tool_names", None)
     if isinstance(claimed, (set, frozenset)):
-        return function_name in claimed and memory_manager.has_tool(function_name)
-    return memory_manager.has_tool(function_name)
+        return function_name in claimed and has_tool(function_name) is True
+    return has_tool(function_name) is True
+
+
+def _borrowed_memory_provider_handler(agent: Any, function_name: str) -> Optional[Callable[[dict[str, Any]], Any]]:
+    handlers = getattr(agent, "_borrowed_memory_provider_tools", None)
+    if not isinstance(handlers, dict):
+        return None
+    handler = handlers.get(function_name)
+    return handler if callable(handler) else None
+
+
+def is_memory_provider_tool(agent, function_name: str) -> bool:
+    """``function_name`` is served by the agent's memory provider (both paths, before the registry)."""
+    return _agent_owns_memory_provider_tool(agent, function_name) or (
+        _borrowed_memory_provider_handler(agent, function_name) is not None
+    )
+
+
+def dispatch_memory_provider_tool(agent, function_name: str, args: dict[str, Any]) -> Any:
+    """Dispatch a memory-provider tool call via the agent's manager or a fork's borrowed handler."""
+    if _agent_owns_memory_provider_tool(agent, function_name):
+        return agent._memory_manager.handle_tool_call(
+            function_name,
+            args,
+            caller_gsk=(getattr(agent, "_gateway_session_key", "") or ""),
+        )
+    if (handler := _borrowed_memory_provider_handler(agent, function_name)) is not None:
+        return handler(args)
+    raise RuntimeError(f"No memory provider handles tool '{function_name}'")
 
 
 def is_context_engine_tool(agent, function_name: str) -> bool:

@@ -41,8 +41,8 @@ from agent.lsp import deferred as lsp_deferred
 from agent.prompt_cache_scope import conversation_id
 from agent.inline_tool_executors import (
     INLINE_TOOL_EXECUTORS, InlineToolContext, apply_transform_tool_result,
-    emit_on_tool_start, emit_terminal_post_tool_call, is_context_engine_tool,
-    is_memory_provider_tool, resolve_invoke_tool_executor, tool_hook_ids,
+    dispatch_memory_provider_tool, emit_on_tool_start, emit_terminal_post_tool_call,
+    is_context_engine_tool, is_memory_provider_tool, resolve_invoke_tool_executor, tool_hook_ids,
 )
 from agent.interpreter_shutdown import interpreter_shutting_down
 from agent.message_metadata import stamp_data_use, tag_turn_row
@@ -1734,10 +1734,7 @@ def _resolve_sequential_dispatch(agent, ref: _ToolCallRef, messages: list) -> _S
     if is_memory_provider_tool(agent, function_name):
         # Memory-provider tools (hindsight_retain, honcho_search, ...) are not in the registry.
         return _SequentialDispatch(
-            execute=lambda next_args: agent._memory_manager.handle_tool_call(
-                function_name, next_args,
-                caller_gsk=(getattr(agent, "_gateway_session_key", "") or ""),
-            ),
+            execute=lambda next_args: dispatch_memory_provider_tool(agent, function_name, next_args),
             spinner=_start_quiet_tool_spinner(agent, function_name, function_args),
             error_result=lambda e: json.dumps({"error": f"Memory tool '{function_name}' failed: {e}"}),
             error_log="memory_manager.handle_tool_call raised for %s: %s",
