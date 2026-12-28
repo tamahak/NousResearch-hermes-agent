@@ -836,7 +836,7 @@ def _sandbox_archive_paths(home: Any, refs: list[str]) -> list[str]:
             path = folder and folder + name
         else:
             path = _archive_stub_path(host_path)
-            if plain and (path is None or path.endswith("/" + name)):
+            if plain and (path is None or path == host_path or path.endswith("/" + name)):
                 folder, known = path and path[:-len(name)], True
         if path:
             paths.append(path)
