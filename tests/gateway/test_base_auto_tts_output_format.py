@@ -146,3 +146,59 @@ async def test_failed_voice_reply_is_explained_once_per_failure_streak():
     notices = [sent["content"] for sent in adapter.sent if sent["content"] != "reply text"]
     assert notices == ["Voice reply failed: ElevenLabs TTS error (HTTP 401): Invalid API key"] * 2
     assert adapter.play_tts.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_post_turn_auto_tts_repairs_vorbis_in_ogg_for_telegram(tmp_path, monkeypatch):
+    """The voice reply is made after the turn cleared the session platform; a backend that wrote Ogg/Vorbis
+    into the .ogg path must still be converted, and never marked as voice when it cannot be."""
+    from pathlib import Path
+
+    from gateway.platforms.base_auto_tts import synthesize_auto_tts
+    from gateway.session_context import clear_session_vars, reset_session_vars, scoped_session_platform
+    from tools import tts_tool
+    from speech.synthesis.delivery import _sniff_ogg_codec
+
+    def first_ogg_page(codec_id: bytes) -> bytes:
+        return b"OggS" + bytes(22) + bytes((1, len(codec_id))) + codec_id
+
+    def write_vorbis(_provider, _text, file_path, _config, _instructions):
+        Path(file_path).write_bytes(first_ogg_page(b"\x01vorbis"))
+
+    conversions = []
+
+    def repair_to_opus(file_path, **kwargs):
+        assert kwargs["output_path"] == file_path
+        assert _sniff_ogg_codec(file_path) == "vorbis"
+        conversions.append(file_path)
+        Path(file_path).write_bytes(first_ogg_page(b"OpusHead"))
+        return file_path
+
+    monkeypatch.delenv("HERMES_SESSION_PLATFORM", raising=False)
+    monkeypatch.setattr(tts_tool, "_load_tts_config", lambda: {"provider": "openai"})
+    monkeypatch.setattr(tts_tool, "_select_builtin_engine", lambda provider: (provider, None))
+    monkeypatch.setattr(tts_tool, "_synthesize_builtin", write_vorbis)
+    monkeypatch.setattr("tools.tts_tool.check_tts_requirements", lambda: True)
+    monkeypatch.setattr("gateway.platforms.base.transcode_to_ogg_opus", repair_to_opus)
+
+    adapter = _DummyAdapter(Platform.TELEGRAM)
+    adapter.prepare_tts_text = lambda text: text
+    requested = str(tmp_path / "reply.ogg")
+
+    # The actual post-handler path clears these vars before starting TTS.
+    clear_session_vars([])
+    try:
+        files, out = await synthesize_auto_tts(
+            adapter, "hello", None, lambda _platform: requested
+        )
+        assert out == requested
+        assert files == [requested]
+        assert _sniff_ogg_codec(requested) == "opus"
+        assert conversions == [requested]
+
+        monkeypatch.setattr("gateway.platforms.base.transcode_to_ogg_opus", lambda *a, **k: None)  # no ffmpeg
+        with scoped_session_platform("telegram"):
+            result = json.loads(tts_tool.text_to_speech_tool("hello", output_path=requested))
+        assert (result["success"], result["voice_compatible"]) == (True, False)
+    finally:
+        reset_session_vars()
