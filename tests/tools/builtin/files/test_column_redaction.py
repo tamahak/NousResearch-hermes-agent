@@ -217,6 +217,22 @@ def test_char_budget_uses_visible_columns_and_skips_hidden_lines(tmp_path, monke
     assert page["next_offset"] == 2 and "next_read" not in page
 
 
+def test_no_page_of_a_long_line_splits_a_redaction_mark(tmp_path):
+    token = "ghp_" + "a1B2c3D4e5F6g7H8i9J0" * 2
+    masked = redact.redact_sensitive_text(token, file_read=True)
+    for lead in range(1980, 2004):
+        path = tmp_path / f"{lead}.txt"
+        path.write_bytes((("w " * 1200)[:lead] + " " + token + " " + "z " * 1900 + token + " end").encode())
+        with programmatic_file_read():
+            page = read({"path": str(path)})
+            pieces = [page["text"]]
+            while cursor := page.get("next_read"):
+                page = read(cursor)
+                pieces.append(page["text"])
+        assert "".join(pieces).count(masked) == 2
+        assert all(piece.count("«redacted:") == piece.count(masked) for piece in pieces)
+
+
 def test_generated_file_helper_can_follow_the_returned_cursor(tmp_path):
     path = tmp_path / "long.txt"
     path.write_bytes(b"header\n" + b"a" * 2000 + b"last word\n")

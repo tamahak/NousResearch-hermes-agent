@@ -773,6 +773,12 @@ def _column_page(
     return lines, digest
 
 
+def _whole_mask_end(line: str, start: int, end: int) -> int:
+    """*end*, or the start of the redaction mark it would split (never *start* itself: a read has to advance)."""
+    mark = line.rfind("«redacted:", start, end + len("«redacted:") - 1)
+    return mark if mark > start and end <= line.find("»", mark) else end
+
+
 def _column_cursor(path: str, line: int, column: int, version: str) -> dict:
     return {
         "path": path, "offset": line, "limit": 1,
@@ -789,13 +795,20 @@ def _column_preview(
     if not lines:
         return False
     width = _results.get_max_line_length()
-    content, _ = file_ops._number_lines(lines.copy(), offset)
+    ends = [_whole_mask_end(line, 0, width) if len(line) > width else len(line) for line in lines]
+    content = "\n".join(
+        f"{number}|{line[:end]}{CUT_LINE_MARK if end < len(line) else ''}"
+        for number, (line, end) in enumerate(zip(lines, ends), offset))
     if len(content) > max_chars and not is_programmatic_read():
         content = _apply_char_budget(fields, content, offset, result.total_lines, max_chars)
     result.content = fields["content"] = content
     fields.pop("truncated_lines", None)
     for i, row in enumerate(content.split("\n")):
-        shown = min(width, len(row.partition("|")[2]))
+        prefix, _, body = row.partition("|")
+        shown = min(ends[i], len(body))
+        if shown < ends[i] and (whole := _whole_mask_end(lines[i], 0, shown)) < shown:
+            shown = whole  # only a lone first line is cut by the budget
+            result.content = fields["content"] = f"{prefix}|{body[:shown]}"
         if shown < len(lines[i]):
             fields["truncated_lines"] = True
             if shown:
@@ -817,6 +830,8 @@ def _read_file_columns(
         return tool_error("Column offset is beyond the end of this line.")
     width = min(_results.get_max_line_length(), max(1, _get_max_read_chars() // 8))
     after = column + width
+    if after <= len(content):
+        after = _whole_mask_end(content, column - 1, after - 1) + 1
     piece = content[column - 1:after - 1]
     fragment: dict[str, object] = {
         "content": f"{line}|{piece}",

@@ -1537,15 +1537,8 @@ class ShellFileOperations(FileOperations):
     def _native_column_path(self, path: str) -> str | None:
         if sys.platform != "win32":
             return self._native_path(path) if self._native_read_enabled() else None
-        # Host reads arrive resolved. Never open a sandbox or ambiguous path on this machine.
-        if not self.shell.host_fs or os.environ.get("HERMES_NATIVE_FILE_READ", "1").strip().lower() in (
-            "0", "false", "no", "off",
-        ):
-            return None
-        full = msys_drive_to_windows(path)
-        if not re.match(r"^[A-Za-z]:[\\/]", full) or os.path.isreserved(full):
-            return None
-        return full
+        # Host reads arrive resolved. Never open a sandbox path on this machine.
+        return _native_io.windows_host_path(path) if self.shell.host_fs else None
 
     def read_text_for_continuation(self, path: str, max_bytes: int) -> tuple[bytes | None, str | None]:
         """Read a bounded regular text file through the same backend as normal reads."""
