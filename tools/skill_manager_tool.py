@@ -11,12 +11,14 @@ from hermes_cli.skill_catalog import provenance
 
 import contextvars as _ctxvars
 import hashlib
+import inspect
 import json
 from contextlib import ExitStack, suppress
 import logging
 import os
 import re
 import shutil
+import subprocess
 from collections import Counter
 from itertools import chain
 from pathlib import Path
@@ -30,6 +32,7 @@ from hermes_constants import get_default_hermes_root
 from hermes_cli.config import cfg_get
 from agent.skill_utils import (
     extract_skill_description,
+    get_skill_create_dir,
     get_skill_desc_limit,
     is_excluded_skill_path,
     is_skill_description_truncated_for_prompt,
@@ -237,15 +240,18 @@ def _description_preview(content: str) -> str:
     return ""
 
 
-def _resolve_skill_dir(name: str, category: str | None = None) -> Path:
-    """New-skill dir; honors ``skills.create_dir`` (e.g. a shared fleet dir)."""
-    base = _skills_dir()
+def _skill_create_base() -> Path:
+    """Root for new skills: ``skills.create_dir`` when set, else the local skills dir."""
     try:
-        from agent.skill_utils import get_skill_create_dir
-        base = get_skill_create_dir() or base
+        return get_skill_create_dir() or _skills_dir()
     except Exception:
         logger.debug("skills.create_dir lookup failed", exc_info=True)
-    return base / (category or "") / name
+        return _skills_dir()
+
+
+def _resolve_skill_dir(name: str, category: str | None = None) -> Path:
+    """New-skill dir; honors ``skills.create_dir`` (e.g. a shared fleet dir)."""
+    return _skill_create_base() / (category or "") / name
 
 
 def _iter_skill_dirs(root: Path):
@@ -766,6 +772,155 @@ _skill_gate_bypass: _ctxvars.ContextVar[bool] = _ctxvars.ContextVar(
     "skill_gate_bypass", default=False)
 
 
+def skill_digest(skill_dir: Path) -> str:
+    """§5.2 content digest: sha256 over ``<relpath>\\0<sha256 hex>\\n`` entries sorted by POSIX
+    relative path. Regular files only; symlinks ignored; ``__pycache__`` and ``.locks`` skipped."""
+    skill_dir = Path(skill_dir)
+    entries = []
+    for dirpath, dirnames, filenames in os.walk(skill_dir, followlinks=False):
+        dirnames[:] = [d for d in dirnames
+                       if d not in ("__pycache__", ".locks")
+                       and not os.path.islink(os.path.join(dirpath, d))]
+        for filename in filenames:
+            full = Path(dirpath) / filename
+            if full.is_symlink() or not full.is_file():
+                continue
+            entries.append((full.relative_to(skill_dir).as_posix(),
+                            hashlib.sha256(full.read_bytes()).hexdigest()))
+    entries.sort(key=lambda e: e[0])
+    body = "".join(f"{rel}\0{digest}\n" for rel, digest in entries)
+    return hashlib.sha256(body.encode("utf-8")).hexdigest()
+
+
+_GIT_ANCHOR_TIMEOUT = 5
+
+
+def _git_rev(directory: Path, *args: str, timeout: float = _GIT_ANCHOR_TIMEOUT) -> Optional[str]:
+    """stdout of ``git -C directory <args>``, or None when git fails, times out, or cannot run."""
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(directory), *args], capture_output=True, text=True,
+            encoding="utf-8", errors="replace", check=False, timeout=timeout,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        logger.debug("git rev-parse failed or timed out: %s", args, exc_info=True)
+        return None
+    return proc.stdout.strip() if proc.returncode == 0 else None
+
+
+def _git_target_dirty(repo: Path, rel: str) -> bool:
+    """True when ``rel`` has tracked, staged or untracked changes in the git worktree."""
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(repo), "status", "--porcelain", "--untracked-files=all", "--", rel],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            check=False, timeout=_GIT_ANCHOR_TIMEOUT,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        logger.debug("git status failed or timed out for %s", rel, exc_info=True)
+        return True
+    return proc.returncode != 0 or bool(proc.stdout.strip())
+
+
+def _skill_anchor_specs(payload: dict) -> dict[str, str | None]:
+    """Map each skill target to its creation category (``None`` for non-create or absent category)."""
+    ops = payload.get("operations")
+    if isinstance(ops, list):
+        default_name = payload.get("name")
+        specs: dict[str, str | None] = {}
+        for op in ops:
+            if not isinstance(op, dict):
+                continue
+            name = op.get("name") or default_name
+            if not isinstance(name, str) or not name:
+                continue
+            category = op.get("category") if op.get("action") == "create" else None
+            if name not in specs or (specs[name] is None and category):
+                specs[name] = category if isinstance(category, str) and category else None
+        return specs
+    name = payload.get("name")
+    if not isinstance(name, str) or not name:
+        return {}
+    category = payload.get("category") if payload.get("action") == "create" else None
+    return {name: category if isinstance(category, str) and category else None}
+
+
+def _skill_anchor(payload: dict) -> Optional[dict]:
+    """§5.1 staging anchor for the skill targets of ``payload``: ``git_tree`` inside a git
+    worktree, ``sha256`` for a local skill, ``absent`` for a missing target. ``git_tree`` paths
+    are relative to the git worktree root and carry no ``root``. Non-git targets under a
+    ``skills.create_dir`` root outside ``<home>/skills`` carry ``root="create_dir"`` with paths
+    relative to that root; a nested creation root under ``<home>/skills`` keeps paths relative to
+    ``<home>/skills`` without ``root``. Staging must never fail on capture: any error returns None
+    (harvest then refuses the proposal, fail-closed)."""
+    try:
+        specs = _skill_anchor_specs(payload)
+        if not specs:
+            return None
+        skills_root = _skills_dir().resolve()
+        create_base = _skill_create_base().resolve()
+        targets: dict[str, dict] = {}
+        repo_head: Optional[str] = None
+        repo_root: Optional[Path] = None
+        for name, category in sorted(specs.items()):
+            found = _find_skill(name)
+            if not found:
+                if category is not None and (
+                        any(sep in category for sep in ("/", "\\"))
+                        or ".." in Path(category).parts):
+                    return None
+                rel = (category + "/" if category else "") + name
+                target = {"kind": "absent", "path": rel}
+                if create_base != skills_root:
+                    target["root"] = "create_dir"
+                targets[name] = target
+                continue
+            skill_dir = Path(found["path"]).resolve()
+            top = _git_rev(skill_dir, "rev-parse", "--show-toplevel")
+            if not top:
+                if skill_dir.is_relative_to(skills_root):
+                    rel, root_label = skill_dir.relative_to(skills_root).as_posix(), None
+                elif create_base != skills_root and skill_dir.is_relative_to(create_base):
+                    rel, root_label = skill_dir.relative_to(create_base).as_posix(), "create_dir"
+                else:
+                    return None
+                target = {"kind": "sha256", "path": rel, "value": skill_digest(skill_dir)}
+                if root_label is not None:
+                    target["root"] = root_label
+                targets[name] = target
+                continue
+            repo = Path(top).resolve()
+            rel = skill_dir.relative_to(repo).as_posix()
+            if _git_target_dirty(repo, rel):
+                logger.debug("skill anchor: dirty git target %s", rel)
+                return None
+            if repo_root is None:
+                repo_root = repo
+            elif repo != repo_root:
+                logger.debug("skill anchor: targets span multiple git repositories")
+                return None
+            head = _git_rev(repo, "rev-parse", "HEAD")
+            value = _git_rev(repo, "rev-parse", f"HEAD:{rel}")
+            if not head or not value:
+                return None  # uncommitted or otherwise unverifiable tree: fail closed
+            targets[name] = {"kind": "git_tree", "path": rel, "value": value}
+            repo_head = repo_head or head
+        return {"schema": 1, "repo_head": repo_head, "targets": targets}
+    except Exception:
+        logger.warning("skill anchor capture failed; staging without anchor", exc_info=True)
+        return None
+
+
+def _stage_write_with_anchor(wa, payload: dict, gist: str) -> dict:
+    """``wa.stage_write`` the payload plus its captured anchor; a substituted stub whose
+    signature has no ``anchor`` kwarg is called without it."""
+    anchor = _skill_anchor(payload)
+    if anchor is not None and "anchor" in inspect.signature(wa.stage_write).parameters:
+        return wa.stage_write(wa.SKILLS, payload, summary=gist, origin=wa.current_origin(),
+                              anchor=anchor)
+    return wa.stage_write(wa.SKILLS, payload, summary=gist, origin=wa.current_origin())
+
+
 def _run_write_gate(build_staging):
     """Shared write gate: None to proceed, else a JSON tool result (blocked/staged).
     ``build_staging(wa) -> (payload, gist)`` runs only when staging. Fails open if
@@ -780,7 +935,7 @@ def _run_write_gate(build_staging):
     if decision.blocked:
         return tool_error(decision.message, success=False)
     payload, gist = build_staging(wa)
-    record = wa.stage_write(wa.SKILLS, payload, summary=gist, origin=wa.current_origin())
+    record = _stage_write_with_anchor(wa, payload, gist)
     return json.dumps({"success": True, "staged": True, "pending_id": record["id"],
                        "gist": gist, "message": decision.message}, ensure_ascii=False)
 
