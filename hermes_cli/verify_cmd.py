@@ -44,12 +44,13 @@ def run_verify_command(args) -> int:
         return 0
 
     phases = tuple(args.phase) if args.phase else None
+    baseline = _evidence_baseline(root)
     result = run_verify(
         root, recipe, phases=phases, phase_timeout=args.timeout, ready_timeout=args.ready_timeout,
         skip_start=args.skip_start, port_override=args.port,
     )
 
-    _record_evidence(root, recipe, result, partial=bool(phases or args.skip_start))
+    _record_evidence(root, recipe, result, partial=bool(phases or args.skip_start), baseline=baseline)
 
     if args.json:
         payload = result.to_dict()
@@ -80,7 +81,17 @@ def _merge_project_facts_commands(root: Path, recipe) -> None:
             existing.add(command)
 
 
-def _record_evidence(root: Path, recipe, result, *, partial: bool) -> None:
+def _evidence_baseline(root: Path):
+    """The workspace revision before the run, so a pass is pinned to what it checked. Fail-silent."""
+    try:
+        from agent.verification_evidence import verify_check_baseline
+
+        return verify_check_baseline(root=root)
+    except Exception:
+        return None
+
+
+def _record_evidence(root: Path, recipe, result, *, partial: bool, baseline=None) -> None:
     """Record the completed run into the verification evidence ledger.
 
     Fail-silent: a ledger problem must never change the CLI's exit code or output. ``partial``
@@ -100,6 +111,7 @@ def _record_evidence(root: Path, recipe, result, *, partial: bool) -> None:
             command="hermes verify",
             scope="targeted" if partial else "full",
             output="\n".join(tails),
+            baseline=baseline,
         )
     except Exception:
         pass

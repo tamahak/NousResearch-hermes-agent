@@ -224,12 +224,21 @@ def _redact_spill_file(path, total_chars, hide, after="") -> tuple[list[tuple[st
     return [("output_total_chars", total_chars), ("full_output_path", path), ("truncation_note", note)], clean
 
 
-def _verification_evidence(command, cwd, session_id, returncode, output, pipeline_status=None) -> Optional[dict]:
+def verification_baseline(command: str, cwd: Optional[str]) -> Any:
+    """The workspace revision before a foreground command runs, for ``_verification_evidence``."""
+    with _quiet("verification baseline"):
+        from agent.verification_evidence import terminal_check_baseline
+        return terminal_check_baseline(command=command, cwd=cwd)
+    return None
+
+
+def _verification_evidence(command, cwd, session_id, returncode, output, pipeline_status=None,
+                           baseline=None) -> Optional[dict]:
     with _quiet("verification evidence recording"):
         from agent.verification_evidence import record_terminal_result
         evidence = record_terminal_result(command=command, cwd=cwd, session_id=session_id,
                                           exit_code=returncode, output=output,
-                                          pipeline_status=pipeline_status)
+                                          pipeline_status=pipeline_status, baseline=baseline)
         if evidence:
             return {k: evidence.get(k) for k in ("status", "kind", "scope", "canonical_command")}
     return None
@@ -272,8 +281,10 @@ def finalize_foreground_result(
     *, command: str, result: dict, env: Any, env_type: str, effective_task_id: str,
     task_id: Optional[str], session_id: Optional[str], session_key: str,
     workdir: Optional[str], command_cwd: Optional[str], approval_note: Optional[str],
+    check_baseline: Any = None,
 ) -> str:
-    """Turn a raw ``env.execute`` result into the tool's JSON result string."""
+    """Turn a raw ``env.execute`` result into the tool's JSON result string.
+    ``check_baseline`` is :func:`verification_baseline`, read before the command ran."""
     from tools.terminal_tool import record_session_cwd
 
     # Record the cwd this command finished in as THIS session's durable cwd —
@@ -330,7 +341,7 @@ def finalize_foreground_result(
         *spill_fields,
         ("verification_evidence", _verification_evidence(
             command, command_cwd, session_id or task_id or effective_task_id or "default",
-            returncode, output, result.get("pipeline_status"))),
+            returncode, output, result.get("pipeline_status"), check_baseline)),
         ("approval", approval_note or None),
         ("exit_code_meaning", exit_note or None),
         ("hint", failure_hint or None),
