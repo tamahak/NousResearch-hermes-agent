@@ -27,6 +27,7 @@ import { ShowInFolderFrom } from '@/components/chat/show-in-folder'
 import { PageLoader } from '@/components/page-loader'
 import { Tip } from '@/components/ui/tooltip'
 import { translateNow, useI18n } from '@/i18n'
+import { BrowserApiError } from '@/lib/browser-transport'
 import {
   desktopFileDiff,
   DesktopFileMissingError,
@@ -45,6 +46,8 @@ import { isComposerChord } from '@/lib/keybinds/chords'
 import { normalizeOrLocalPreviewTarget } from '@/lib/local-preview'
 import { shikiLanguageForFilename, wrapsLongLines } from '@/lib/markdown-code'
 import { normalizeFilePreviewMath } from '@/lib/markdown-preprocess'
+import { checkMidiSize, dataUrlToUint8Array, hasMidiHeader, MAX_MIDI_PREVIEW_BYTES } from '@/lib/midi-parser'
+import { fileExtension } from '@/lib/preview-file-target'
 import {
   decodeHashFragment,
   noteDirectory,
@@ -68,6 +71,7 @@ import { $connection, $currentCwd } from '@/store/session'
 import { notifyWorkspaceChanged } from '@/store/workspace-events'
 
 import { resolveBinaryPreviewDataUrl, useLocalFileAutoRefresh } from './preview-file-watch'
+import { PreviewMidi } from './preview-midi'
 import { usePreviewSelectAll } from './preview-select-all'
 import { type SourceBodyProps, WrappedSource } from './preview-wrapped-source'
 import { ReportExportMenu } from './report-export-menu'
@@ -185,6 +189,7 @@ interface LocalPreviewState {
   binary?: boolean
   byteSize?: number
   dataUrl?: string
+  midiBytes?: Uint8Array
   /** Working-tree-vs-HEAD unified diff, when the file has uncommitted changes. */
   diff?: string
   error?: string
@@ -1065,8 +1070,13 @@ function canEditTextPreview(isText: boolean, isImage: boolean, blockedByTarget: 
 function buildTextPreviewState(
   result: Awaited<ReturnType<typeof readTextPreview>>,
   fallbackLanguage: string | undefined,
-  forcePreview: boolean
+  forcePreview: boolean,
+  mayBeMapInfo: boolean
 ): { shouldBlock: boolean; state: LocalPreviewState } {
+  if (mayBeMapInfo && result.binary && result.byteSize !== undefined) {
+    checkMidiSize(result.byteSize)
+  }
+
   const shouldBlock = !forcePreview && (result.binary || (result.byteSize ?? 0) > TEXT_PREVIEW_MAX_BYTES)
 
   return {
@@ -1092,6 +1102,34 @@ async function loadOptionalFileDiff(filePath: string): Promise<string> {
   } catch {
     return ''
   }
+}
+
+function previewReadPolicy(target: PreviewTarget, filePath: string, forcePreview: boolean) {
+  const kind = target.previewKind
+  const mayBeMapInfo = kind === 'midi' && fileExtension(filePath) === '.mid'
+  const largeTextTable = mayBeMapInfo && (forcePreview || (target.binary === false && (target.byteSize ?? 0) > MAX_MIDI_PREVIEW_BYTES))
+  const usesDataUrl = kind === 'image' || kind === 'pdf' || (kind === 'midi' && !largeTextTable)
+  const isText = mayBeMapInfo || kind === 'text' || kind === 'binary' || kind === 'html'
+  const blockedByTarget = !usesDataUrl && !forcePreview && (target.binary || target.large)
+
+  return { blockedByTarget, isText, mayBeMapInfo, usesDataUrl }
+}
+
+/** A text .mid table must go through the text reader to establish editability. */
+function binaryPreviewState(dataUrl: string | null, isMidi: boolean, mayBeMapInfo: boolean): LocalPreviewState | null {
+  if (dataUrl === null) {
+    return null
+  }
+  if (!isMidi || !dataUrl) {
+    return { dataUrl, loading: false }
+  }
+
+  const midiBytes = dataUrlToUint8Array(dataUrl)
+  if (mayBeMapInfo && !hasMidiHeader(midiBytes) && !looksBinaryBytes(midiBytes)) {
+    return null
+  }
+
+  return { midiBytes, loading: false }
 }
 
 export function LocalFilePreview({ autoReloadKey = 0, initialSource = false, onClose, onSelectRendered, reloadKey, sessionId, tabId = '', target }: {
@@ -1148,6 +1186,7 @@ export function LocalFilePreview({ autoReloadKey = 0, initialSource = false, onC
   filePathRef.current = filePath
   const renameAbortErrorRef = useRef(false)
   const isImage = target.previewKind === 'image'
+  const isMidi = target.previewKind === 'midi'
   const isPdf = target.previewKind === 'pdf'
 
   useLocalFileAutoRefresh(autoReloadKey, filePath, sessionId, editingRef, baselineRef, setConflict, setSelfReload, readTextPreview)
@@ -1182,24 +1221,13 @@ export function LocalFilePreview({ autoReloadKey = 0, initialSource = false, onC
     }
   )
 
-  // In source mode HTML files take the same path as plain text files; the
-  // pane owns the rendered (webview) mode. `previewKind === 'binary'` arrives
-  // when the file is forcibly previewed past the binary refusal screen.
-  const isText = target.previewKind === 'text' || target.previewKind === 'binary' || target.previewKind === 'html'
-
-  const blockedByTarget = !isImage && !isPdf && !forcePreview && (target.binary || target.large)
+  const { blockedByTarget, isText, mayBeMapInfo, usesDataUrl } = previewReadPolicy(target, filePath, forcePreview)
 
   useEffect(() => {
     let active = true
 
     async function load() {
-      if (blockedByTarget) {
-        setState({ loading: false })
-
-        return
-      }
-
-      if (!isImage && !isPdf && !isText) {
+      if (blockedByTarget || (!usesDataUrl && !isText)) {
         setState({ loading: false })
 
         return
@@ -1208,19 +1236,30 @@ export function LocalFilePreview({ autoReloadKey = 0, initialSource = false, onC
       setState({ loading: true })
 
       try {
-        if (isImage || isPdf) {
-          const dataUrl = await resolveBinaryPreviewDataUrl(
-            filePath,
-            target.dataUrl,
-            reloadKey > 0 || selfReload > 0,
-            sessionId
-          )
+        if (usesDataUrl) {
+          const refresh = reloadKey > 0 || selfReload > 0
+          if (isMidi && !refresh && target.byteSize !== undefined) {
+            checkMidiSize(target.byteSize)
+          }
+          const dataUrl = await resolveBinaryPreviewDataUrl(filePath, target.dataUrl, refresh, {
+            sessionId, maxBytes: isMidi ? MAX_MIDI_PREVIEW_BYTES : undefined
+          }).catch((error: unknown) => {
+            // The Webapp caps data URLs below the text viewer's opt-in limit.
+            if (mayBeMapInfo && error instanceof BrowserApiError && error.status === 413) {
+              return null
+            }
+            throw error
+          })
 
-          if (active) {
-            setState({ dataUrl, loading: false })
+          if (!active) {
+            return
           }
 
-          return
+          const preview = binaryPreviewState(dataUrl, isMidi, mayBeMapInfo)
+          if (preview) {
+            setState(preview)
+            return
+          }
         }
 
         const result = await readTextPreview(filePath, sessionId, forcePreview)
@@ -1229,7 +1268,7 @@ export function LocalFilePreview({ autoReloadKey = 0, initialSource = false, onC
           return
         }
 
-        const { shouldBlock, state: nextState } = buildTextPreviewState(result, target.language, forcePreview)
+        const { shouldBlock, state: nextState } = buildTextPreviewState(result, target.language, forcePreview, mayBeMapInfo)
         setState(nextState)
 
         if (!shouldBlock) {
@@ -1268,8 +1307,10 @@ export function LocalFilePreview({ autoReloadKey = 0, initialSource = false, onC
     filePath,
     forcePreview,
     fsCacheKey,
-    isImage,
-    isPdf,
+    usesDataUrl,
+    isMidi,
+    mayBeMapInfo,
+    target.byteSize,
     isText,
     reloadKey,
     selfReload,
@@ -1563,12 +1604,7 @@ export function LocalFilePreview({ autoReloadKey = 0, initialSource = false, onC
     return <PreviewEmptyState body={pdfError} primaryAction={closeAction} title={t.preview.unavailable} />
   }
 
-  if (
-    !isImage &&
-    !isPdf &&
-    !forcePreview &&
-    (target.binary || target.large || state.binary || (state.byteSize ?? 0) > TEXT_PREVIEW_MAX_BYTES)
-  ) {
+  if (blockedByTarget || (!forcePreview && (state.binary || (state.byteSize ?? 0) > TEXT_PREVIEW_MAX_BYTES))) {
     return (
       <FilePreviewWarning
         onSelectRendered={onSelectRendered}
@@ -1578,6 +1614,12 @@ export function LocalFilePreview({ autoReloadKey = 0, initialSource = false, onC
         target={target}
       />
     )
+  }
+
+  if (isMidi && state.text === undefined) {
+    return state.midiBytes
+      ? <PreviewMidi bytes={state.midiBytes} label={target.label} />
+      : <PreviewEmptyState body={t.preview.noInlineBody('audio/midi')} primaryAction={closeAction} title={t.preview.unavailable} />
   }
 
   if (isImage && state.dataUrl) {
