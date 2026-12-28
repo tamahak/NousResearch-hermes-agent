@@ -1579,6 +1579,10 @@ def build_turn_context(
     # Reset first: a cached gateway agent must never carry the previous turn's bot author into a human turn.
     turn_author = parse_turn_author(turn_author)
     agent._turn_author = turn_author
+    # A per-call system_message overrides the ephemeral prompt for this call
+    # only (Python library guide); rewritten every turn here, so the next
+    # ordinary call carries the ephemeral prompt again.
+    agent._ephemeral_suppressed_for_turn = bool(system_message)
 
     # A session an older build rotated: adopt its live continuation (or reopen an orphan) before binding log/turn
     # ids or copying client history, so everything in this turn belongs to the canonical tip.
@@ -1972,7 +1976,9 @@ def build_api_messages(
     # Plugin/recall context goes into the user message, never the system prompt: the
     # prompt is built ONCE per session and replayed verbatim (stable cache prefix).
     effective_system = active_system_prompt or ""
-    if agent.ephemeral_system_prompt:
+    if agent.ephemeral_system_prompt and not getattr(
+        agent, "_ephemeral_suppressed_for_turn", False
+    ):
         effective_system = (effective_system + "\n\n" + agent.ephemeral_system_prompt).strip()
     if effective_system:
         api_messages = [{"role": "system", "content": effective_system}] + api_messages

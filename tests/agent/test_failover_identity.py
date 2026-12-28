@@ -120,6 +120,19 @@ class TestSyncFailoverSystemMessage:
 
 
 
+    def test_suppressed_ephemeral_stays_out_of_synced_message(self):
+        # A per-call system_message overrides the ephemeral prompt for that
+        # call (#177819), including on the failover resync path.
+        agent = _agent(ephemeral="EPHEMERAL")
+        agent._ephemeral_suppressed_for_turn = True
+        api_messages = [
+            {"role": "system", "content": _PROMPT},
+            {"role": "user", "content": "hi"},
+        ]
+        _sync_failover_system_message(agent, api_messages, _PROMPT)
+        assert "EPHEMERAL" not in api_messages[0]["content"]
+
+
 class TestSyncFailoverPreservesCacheDecoration:
     """The sync must not flatten a cache-decorated system message.
 
