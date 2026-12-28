@@ -433,6 +433,7 @@ from gateway.platforms.helpers import (
     fence_state_after, reply_file_off, try_reply_file, typing_metadata_for_turn, sender_may_see_activity, typing_pause_key,
     typing_refresh_wanted, hash_for_log)
 from gateway.platforms.base_post_delivery import run_post_delivery_callback, turn_run_generation
+from gateway.platforms.base_session_command import close_text_batch_at_stop, dispatch_active_session_command, dispatch_command_without_batching
 from gateway.platforms.base_delivery_ledger import (
     finalize_final_obligation, ledger_attempted, ledger_bracket, record_final_obligation, send_ledgered_final)
 from gateway.platforms.base_exec_approval import (  # approval_kind(_scope) / is_schedule_kind / ea_key / ea_t / code_fence: published to adapters
@@ -2339,7 +2340,7 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
 
     def _enqueue_text_event(self, event: MessageEvent) -> None:
         """Buffer a text event (merging into a pending one) and restart the flush timer."""
-        if self._drop_unresolved(event):
+        if self._drop_unresolved(event) or dispatch_command_without_batching(self, event):
             return
         key = text_batch_slot(self._pending_text_batches, self._text_batch_key(event), event)
         existing = self._pending_text_batches.get(key)
@@ -3750,12 +3751,10 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
 
     async def _dispatch_active_session_command(self, event: MessageEvent, session_key: str, cmd: str) -> None:
         """/stop, /new, /reset on a busy session: cancel only on the runner's verdict (#136759)."""
-        from gateway.platforms.base_session_command import dispatch_active_session_command
         await dispatch_active_session_command(self, event, session_key, cmd)
 
     async def handle_message(self, event: MessageEvent) -> None:
-        """Process an incoming message; returns quickly by spawning a background
-        task so new messages (and interrupts) can arrive while an agent runs."""
+        """Process an incoming message in a background task: more messages can arrive while an agent runs."""
         event._gateway_accepted = False
         if not self._message_handler:
             # No handler = every inbound silently discarded on an adapter that still polls and sends;
@@ -3772,6 +3771,7 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
         # Identity FIRST: every key below (routing check, guard lookup, batch lane) derives from it.
         if self._drop_unresolved(event):
             return
+        close_text_batch_at_stop(self, event)
         expected_session_key = str((event.metadata or {}).get("gateway_session_key") or "").strip()
         # Explicitly routed events already name their destination; recovering a
         # different topic would redirect them and yield before the session claim.
