@@ -94,12 +94,6 @@ RUN_BUDGET_WRAPUP_NOTICE = (
 )
 
 
-UNATTENDED_WRAPUP_NOTICE = (
-    "[SYSTEM NOTICE: job time budget nearly exhausted] Stop exploration. If one required check can "
-    "finish inside the remaining time, do it now. Then report completed work, evidence, and open items."
-)
-
-
 def _midturn_request_pressure_tokens(
     agent: Any, api_messages: list[dict[str, Any]], effective_system: str, approx_tokens: int
 ) -> int:
@@ -153,6 +147,7 @@ def _maybe_inject_run_budget_wrapup(agent: Any, messages: list[dict[str, Any]]) 
     ):
         return False
     from agent.context_compressor import _DB_PERSISTED_MARKER
+    from agent.system_prompt import UNATTENDED_WRAPUP_NOTICE
     notice = UNATTENDED_WRAPUP_NOTICE if vars(agent).get("_unattended_job") is True else RUN_BUDGET_WRAPUP_NOTICE
     for msg in reversed(messages):
         if isinstance(msg, dict) and msg.get("role") == "tool":

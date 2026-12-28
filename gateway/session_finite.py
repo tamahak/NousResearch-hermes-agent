@@ -40,6 +40,14 @@ def budget_exhausted_result(progress=None):
     return result
 
 
+def settled_usage(result, usage):
+    """*usage* for the turn's result, or the job's own count at its deadline: a worker that finishes after
+    the owner cut it reports usage from a different instant."""
+    if result.get('turn_exit_reason') != 'run_budget_exhausted':
+        return usage
+    return {key: result[key] for key in ('input_tokens', 'output_tokens', 'total_tokens') if key in result}
+
+
 def finite_turn_required():
     # None preserves legacy standalone CLI's marker. A bound owner turn must
     # never inherit process launch flags from another viewer.

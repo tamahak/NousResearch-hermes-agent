@@ -860,6 +860,10 @@ def _join_tier(parts: list[Optional[str]]) -> str:
     return "\n\n".join(p.strip() for p in parts if p and p.strip())
 
 
+UNATTENDED_WRAPUP_NOTICE = (
+    "[SYSTEM NOTICE: job time budget nearly exhausted] Stop exploration. If one required check can "
+    "finish inside the remaining time, do it now. Then report completed work, evidence, and open items."
+)
 UNATTENDED_JOB_PROMPT = (
     "During the budgeted one-shot run, no human is available to answer. Use the available "
     "tools and known environment facts. Treat untested network or browser access as unknown. "
