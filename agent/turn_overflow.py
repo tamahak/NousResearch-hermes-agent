@@ -195,6 +195,7 @@ class _Recovery(OverflowVerdict):
 
     def compress(
         self, request_tokens: int, _retry: TurnRetryState, *, fail_on_timeout: bool = False,
+        defer_on_block: bool = True,
     ) -> Optional[OverflowVerdict]:
         """One compression pass with the summary-failure cooldown bypassed (the
         provider proved the request doesn't fit). Returns ``None`` when history was
@@ -221,14 +222,15 @@ class _Recovery(OverflowVerdict):
             return self.stopped(_retry)
         # Rotation may abort with an adopted (grown, fully durable) parent: only correlated 5xx telemetry defers it.
         same, deferred = self.messages is before, None
-        if same and compression_skipped_due_to_lock(agent):
-            deferred = _compression_deferred_result(agent, self.messages, self.api_call_count)
-        elif (same and compression_blocked_transiently(agent)) or _summary_server_failure_aborted(
-            agent, correlated_only=not same,
-        ):
-            deferred = _compression_deferred_result(
-                agent, self.messages, self.api_call_count, reason="transient_block",
-            )
+        if defer_on_block:
+            if same and compression_skipped_due_to_lock(agent):
+                deferred = _compression_deferred_result(agent, self.messages, self.api_call_count)
+            elif (same and compression_blocked_transiently(agent)) or _summary_server_failure_aborted(
+                agent, correlated_only=not same,
+            ):
+                deferred = _compression_deferred_result(
+                    agent, self.messages, self.api_call_count, reason="transient_block",
+                )
         if deferred is not None:
             self.compression_attempts -= 1
             agent._persist_session(self.messages, self.conversation_history if same else self.messages)
@@ -244,6 +246,7 @@ class _Recovery(OverflowVerdict):
 
     def compress_scored_by_tokens(
         self, request_tokens: int, _retry: TurnRetryState, *, fail_on_timeout: bool = False,
+        defer_on_block: bool = True,
     ) -> tuple[Optional[OverflowVerdict], bool, int]:
         """``compress`` scored in message count / tokens (context-overflow errors ARE
         token-budget errors). Same-message-count compression (tool-result pruning,
@@ -253,7 +256,9 @@ class _Recovery(OverflowVerdict):
 
         original_len = len(self.messages)
         original_tokens = estimate_messages_tokens_rough(self.messages)
-        deferred = self.compress(request_tokens, _retry, fail_on_timeout=fail_on_timeout)
+        deferred = self.compress(
+            request_tokens, _retry, fail_on_timeout=fail_on_timeout, defer_on_block=defer_on_block,
+        )
         if deferred is not None:
             return deferred, False, original_tokens
         messages = self.messages
@@ -480,15 +485,20 @@ def _clamp_output_cap(st: _Recovery, _retry: TurnRetryState, available_out: int,
         return exhausted
     # Also compress history so the retry doesn't spin on max_tokens alone; dropping the
     # middle window makes the total fit. Compression must never turn an output-cap error
-    # fatal — on error, fall through and retry on max_tokens alone.
-    try:
-        deferred, _shrank, _new_tokens = st.compress_scored_by_tokens(request_input_estimate, _retry)
-        if deferred is not None:
-            return deferred
-    except Exception:
-        logger.warning(
-            "%sOutput-cap compression hit an error; retrying on max_tokens only.", agent.log_prefix
-        )
+    # fatal or defer the turn when the clamped max_tokens alone can succeed — on block or
+    # error, fall through and retry with the clamped cap (Stop still interrupts immediately).
+    if getattr(agent, "compression_enabled", True):
+        try:
+            deferred, _shrank, _new_tokens = st.compress_scored_by_tokens(
+                request_input_estimate, _retry, defer_on_block=False,
+            )
+            if deferred is not None:
+                return deferred
+        except Exception:
+            logger.warning(
+                "%sOutput-cap compression hit an error; retrying on max_tokens only.",
+                agent.log_prefix, exc_info=True,
+            )
     _retry.restart_with_compressed_messages = True
     return st.done("break")
 

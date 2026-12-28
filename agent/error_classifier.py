@@ -351,6 +351,8 @@ _CONTEXT_OVERFLOW_PATTERNS = (
     "input too long: model context limit", "configured input limit",
     # SiliconFlow code 20015: "length of prompt_tokens (51353) must be less than max_seq_len (32768)".
     "must be less than max_seq_len",
+    # llama-server / proxy split: "prompt (N tokens) + max tokens (M) exceeds the context (C)" (#177475).
+    "exceeds the context (",
 )
 
 # Invalid-key rejections some providers return as HTTP 400 instead of 401: xAI's generic
