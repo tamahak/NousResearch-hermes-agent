@@ -25,7 +25,7 @@ import { getApiRequestConnection } from '@/api/client'
 import { type SessionInfo, setSessionUnreadRemote } from '@/hermes'
 
 import { nextDeltaFenceTick } from './delta-refresh-watermarks'
-import { ownerLookupSessionRows, setCronSessions, setMessagingSessions, setSessions } from './session'
+import { getSessionOwnerHint, ownerLookupSessionRows, sessionMatchesStoredId, setCronSessions, setMessagingSessions, setSessions } from './session'
 
 export const UNREAD_WRITE_GUARD_MS = 10_000
 
@@ -48,7 +48,7 @@ const saving = new Map<string, Promise<boolean>>()
 function rowFor(storedId: string) {
   // Messaging rows (telegram, …) live outside recents — resolve across every
   // slice or their unread toggle silently no-ops (#126732).
-  return ownerLookupSessionRows().find(row => row.id === storedId)
+  return ownerLookupSessionRows().find(row => sessionMatchesStoredId(row, storedId))
 }
 
 function patchUnread(row: SessionInfo, unread: boolean, owner: string): void {
@@ -129,16 +129,33 @@ export async function markSessionUnread(target: string | SessionInfo, unread: bo
 }
 
 /** Opening a session clears its persisted unread flag (auto-mark-read).
- *  Best-effort: a failed PATCH is healed by the next honest refresh. */
-export async function clearUnreadOnOpen(storedId: string): Promise<void> {
+ *  Always stamps a row the backend has never tracked (`last_read_at: null`), so
+ *  the read reaches every other device instead of living only in this window's
+ *  localStorage. Hidden sessions (Bot Chats) have no listed row; when the owner
+ *  is known (explicit hint or the session's single recorded owner route) they
+ *  are stamped by id through their own connection. Best-effort: a failed PATCH
+ *  is healed by the next honest refresh. */
+export async function clearUnreadOnOpen(
+  storedId: string,
+  owner?: { connectionId?: string; profile?: string } | null
+): Promise<void> {
   const row = rowFor(storedId)
+  const hint = owner?.profile?.trim() ? owner : getSessionOwnerHint(storedId)
 
-  if (!row || !guardedUnread(row, $unreadWriteGuard.get().get(storedId))) {
+  if (!row && !hint?.profile) {
+    return
+  }
+
+  if (row && !guardedUnread(row, $unreadWriteGuard.get().get(storedId)) && row.last_read_at !== null) {
     return
   }
 
   try {
-    await markSessionUnread(storedId, false)
+    if (row) {
+      await markSessionUnread(storedId, false)
+    } else {
+      await markSessionUnread({ id: storedId, profile: hint?.profile, connection_id: hint?.connectionId, unread: true } as SessionInfo, false)
+    }
   } catch {
     // Ignore: the dot simply returns until a refresh reconciles.
   }

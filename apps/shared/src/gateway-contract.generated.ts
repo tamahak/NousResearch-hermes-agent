@@ -2447,6 +2447,8 @@ export interface ProfileCanonicalSession {
   last_active?: number
   message_count?: number
   live_message_count?: number | null
+  unread?: boolean
+  last_read_at?: number | null
 }
 /** ``clone_from`` omitted = fresh profile + bundled skills (with ``clone_all``: a full copy of the active profile, no bundled skills); ``mirror_credentials`` and ``share_auth`` default on (the bot page's defaults) so a headless bot has a provider. */
 export interface ProfilesCreateParams {
@@ -3086,6 +3088,7 @@ export interface ProjectTreeSession {
   parent_session_id?: string | null
   pinned?: boolean | null
   unread?: boolean | null
+  last_read_at?: number | null
   archived?: boolean | null
   actual_cost_usd?: number | null
   estimated_cost_usd?: number | null
@@ -3878,6 +3881,8 @@ export interface SessionListRow {
   message_count?: number
   live_message_count?: number | null
   source?: string
+  unread?: boolean
+  last_read_at?: number | null
   _lineage_root_id?: string | null
 }
 export interface SessionMostRecentParams {

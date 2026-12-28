@@ -148,6 +148,9 @@ class ProfileCanonicalSession(Result):
     last_active: float | int = 0
     message_count: int = 0
     live_message_count: int | None = None
+    # Shared read state of the Bot Chat (its tip's last_read_at watermark vs activity).
+    unread: bool = False
+    last_read_at: float | None = None
 
 
 class ProfileRow(Result):

@@ -17,6 +17,7 @@ from persistence.sqlite._schema_ddl import (
 )
 from persistence.conversation.messages import CONTENT_REFUSED_DISPLAY_KIND
 from persistence.conversation.search import SenderScope
+from persistence.conversation.sessions import session_unread
 from persistence.sqlite.conversation._store.sql_common import (
     sender_scope_sql, _LISTABLE_CHILD_SQL, _RECOVERABLE_END_REASONS, _RECOVERABLE_END_REASONS_SQL, _SUBAGENT_CHILD_CLAUSE,
     _not_pinned_sql, _sql_preview_raw, QUEUED_PROMPT_METADATA_KEY, _sql_in_window, _sql_session_last_active,
@@ -1062,15 +1063,6 @@ def set_session_read(holder: StoreHolder, session_id: str, read: bool = True) ->
     """Mark read/unread across the compression lineage. ``last_read_at`` is a watermark: unread when
     activity postdates it (no write on the message path). NULL = never tracked = read; 0 = unread."""
     return _set_lineage_column(holder, "last_read_at", session_id, time.time() if read else 0.0)
-
-
-def session_unread(session_row: dict[str, Any]) -> bool:
-    """Unread = activity postdates the ``last_read_at`` watermark (NULL = read)."""
-    last_read = session_row.get("last_read_at")
-    if last_read is None:
-        return False
-    last_active = session_row.get("last_active") or session_row.get("started_at")
-    return float(last_active or 0) > float(last_read)
 
 
 _SESSION_COMPACT_EXCLUDED = frozenset(

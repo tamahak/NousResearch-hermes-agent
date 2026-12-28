@@ -87,6 +87,30 @@ describe('persisted unread (session-unread)', () => {
     expect($sessionSeenCounts.get()).toEqual({ default: { s1: 5 } })
   })
 
+  it('retires a local marker when another device read the row on the backend', () => {
+    $sessionSeenCounts.set({ default: { s1: 3 } })
+    setSessions([session({ id: 's1', message_count: 5 })])
+    markSessionUnreadFinished('s1')
+    expect($unreadFinishedSessionIds.get()).toEqual(['s1'])
+
+    // Another client opened it: the gateway watermark now covers the activity.
+    setSessions([session({ id: 's1', last_active: 100, last_read_at: 120, message_count: 5, unread: false })])
+
+    expect($unreadFinishedSessionIds.get()).toEqual([])
+    expect($unreadFinishedMarkers.get()).toEqual({})
+    expect($sessionSeenCounts.get()).toEqual({ default: { s1: 5 } })
+  })
+
+  it('keeps a local marker when the backend watermark predates newer activity', () => {
+    $sessionSeenCounts.set({ default: { s1: 3 } })
+    setSessions([session({ id: 's1', last_active: 100, last_read_at: 90, message_count: 4, unread: false })])
+    markSessionUnreadFinished('s1')
+
+    setSessions([session({ id: 's1', last_active: 200, last_read_at: 120, message_count: 5, unread: true })])
+
+    expect($unreadFinishedSessionIds.get()).toEqual(['s1'])
+  })
+
   it('keeps a live-edge marker across a transient wipe (gateway/profile switch)', () => {
     setSessions([session({ id: 's1', message_count: 4 })])
     markSessionUnreadFinished('s1')

@@ -177,13 +177,16 @@ def _canonical_session_row(persistence, profile_path):
         tip = head.tip
         tip_row = persistence.sessions.get(tip) or row
         started = row.started_at or 0
+        from persistence.conversation.sessions import session_unread
         return {
             "id": head.owner, "resolved_id": tip, "root_title": row.title or "",
             "title": head.display_title(row.title, row.end_reason, tip_row.title),
             "preview": _latest_message_preview(persistence, tip),
             "started_at": tip_row.started_at or started,
             "last_active": tip_row.last_activity_at or tip_row.started_at or started,
-            "message_count": tip_row.message_count or 0, **_display_count_field(persistence, tip)}
+            "message_count": tip_row.message_count or 0, **_display_count_field(persistence, tip),
+            "unread": session_unread(tip_row.as_session_row()),
+            "last_read_at": tip_row.last_read_at}
     except Exception:
         return None
 

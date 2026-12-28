@@ -308,7 +308,9 @@ def _read_bot_sessions(holder, subject, operator, rule):
                     'preview': text[:80] + '...' if len(text) > 80 else text,
                     'started_at': target['started_at'] or 0,
                     'last_active': target['last_activity_at'] or target['started_at'] or 0,
-                    'message_count': target['message_count'] or 0}
+                    'message_count': target['message_count'] or 0,
+                    'unread': session_unread(dict(target)),
+                    'last_read_at': target['last_read_at']}
 
         fields: dict = {'last_session': None, 'worker_session': None, 'canonical_session': None}
         # The named registry is not a recency window and canonical chats are hidden.
@@ -360,6 +362,8 @@ def _roster_session(fields: Optional[Mapping[str, Any]]) -> Optional[RosterSessi
         started_at=fields["started_at"],
         last_active=fields["last_active"],
         message_count=fields["message_count"],
+        unread=bool(fields.get("unread", False)),
+        last_read_at=fields.get("last_read_at"),
     )
 
 

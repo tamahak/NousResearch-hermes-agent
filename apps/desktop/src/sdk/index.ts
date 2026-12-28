@@ -1893,6 +1893,11 @@ export {
   setBotChatUnreadOwners,
   waitForBotChatReply
 } from '@/store/session-unread'
+/** Tell the gateway the user has read a session (advance `last_read_at`) so
+ *  every other device converges. Used for a hidden Bot Chat whose backend read
+ *  state the plugin observes on the roster (`canonical_session.unread` /
+ *  `last_read_at`) rather than through a listed row. Best-effort. */
+export { clearUnreadOnOpen as stampSessionReadOnServer } from '@/store/session-unread-remote'
 export { usePortalShell } from '@/store/shell-variant'
 /** `sidebarNav.prefs`: hide / re-order the sidebar's nav rows by CONTRIBUTING a
  *  preference (union of hides, `capabilities` never hidden; the first order

@@ -58,3 +58,19 @@ def test_session_list_projects_lineage_root_id(db):
     assert "tip1" in by_id, rows
     # REST already projects this field; the RPC row summary must too (#66663).
     assert by_id["tip1"]["_lineage_root_id"] == "root1"
+
+
+def test_session_list_projects_shared_read_state(db):
+    """RPC list rows carry the backend read watermark so another device can converge."""
+    seed_session(db, "s1", "cli")
+    seed_messages(db, "s1", {"role": "user", "content": "hi"})
+    db.sessions.set_read("s1", False)
+
+    unread_row = _call("session.list", {})["result"]["sessions"][0]
+    assert unread_row["unread"] is True
+    assert unread_row["last_read_at"] == 0.0
+
+    db.sessions.set_read("s1", True)
+    read_row = _call("session.list", {})["result"]["sessions"][0]
+    assert read_row["unread"] is False
+    assert read_row["last_read_at"] is not None and read_row["last_read_at"] > 0
