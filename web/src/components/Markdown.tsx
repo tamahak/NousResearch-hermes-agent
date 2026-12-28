@@ -185,7 +185,10 @@ function Block({
         h4: "text-sm font-medium",
       };
       return (
-        <Tag className={sizes[Tag]}>
+        <Tag
+          lang={hasJapaneseProse(block.content) ? "ja" : undefined}
+          className={sizes[Tag]}
+        >
           <InlineContent text={block.content} highlightTerms={highlightTerms} />
           {caret}
         </Tag>
@@ -208,7 +211,7 @@ function Block({
           className={`space-y-0.5 ${block.ordered ? "list-decimal" : "list-disc"} pl-5 text-sm`}
         >
           {block.items.map((item, i) => (
-            <li key={i}>
+            <li key={i} lang={hasJapaneseProse(item) ? "ja" : undefined}>
               <InlineContent text={item} highlightTerms={highlightTerms} />
               {i === last ? caret : null}
             </li>
@@ -219,7 +222,7 @@ function Block({
 
     case "paragraph":
       return (
-        <p>
+        <p lang={hasJapaneseProse(block.content) ? "ja" : undefined}>
           <InlineContent text={block.content} highlightTerms={highlightTerms} />
           {caret}
         </p>
@@ -280,6 +283,19 @@ function parseInline(text: string): InlineNode[] {
   }
 
   return nodes;
+}
+
+// Han alone cannot distinguish Japanese from Chinese. Only prose kana is
+// evidence: examples in code or a URL must not relabel the surrounding text.
+function hasJapaneseProse(text: string): boolean {
+  return parseInline(text).some((node) => {
+    if (node.type === "code" || node.type === "br") return false;
+    const prose = node.type === "link" ? node.text : node.content;
+    return (
+      !/^(https?:|mailto:)/i.test(prose) &&
+      /[\p{Script=Hiragana}\p{Script=Katakana}]/u.test(prose)
+    );
+  });
 }
 
 function InlineContent({
