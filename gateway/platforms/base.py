@@ -3339,13 +3339,13 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
         return response.text, int(ttl or 0)
 
     async def _dispatch_inline_reply(self, event: MessageEvent, *, log_cmd: Optional[str] = None) -> None:
-        """Call the handler and send its reply inline, with retry, threading and
-        ephemeral deletion — no session lifecycle (active-session bypass paths)."""
+        """Dispatch without a session lifecycle. A cancelled send must not replay the command."""
         handler = self._message_handler
         if handler is None:
             raise RuntimeError("Message handler unavailable")
         thread_meta = _thread_metadata_for_event(event)
         response = await handler(event)
+        event._gateway_accepted = True
         text, eph_ttl = self._unwrap_ephemeral(response)
         if not text:
             return
@@ -3900,9 +3900,7 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
         if event.message_type == MessageType.PHOTO:
             logger.debug("[%s] Queuing photo follow-up for session %s without interrupt", self.name, session_key)
             merge_pending_message_event(self._pending_messages, session_key, event)
-            event._gateway_accepted = True
-            return
-        if self._is_queue_text_debounce_candidate(event):
+        elif self._is_queue_text_debounce_candidate(event):
             logger.debug("[%s] New text message while session %s is active — "
                          "debouncing follow-up (busy_text_mode=queue, window=%.2fs)", self.name,
                          session_key, self._busy_text_debounce_seconds)
@@ -3912,7 +3910,7 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
                          "(no interrupt, will cascade after current turn)", self.name, session_key)
             merge_pending_message_event(self._pending_messages, session_key, event,
                                         merge_text=event.message_type == MessageType.TEXT)
-            event._gateway_accepted = True
+        event._gateway_accepted = True
 
     def _get_human_delay(self) -> float:
         """Random human-like pacing delay (s) from this adapter's ``human_delay`` config range
@@ -4240,6 +4238,7 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
             await self._run_processing_hook("on_processing_start", event)
             event._turn_marker_handoff = self.gateway_runner is not None  # it can release the marker
             response = await handler(event)
+            event._handler_returned = True
             generation = getattr(interrupt_event, "_hermes_run_generation", None)
             # A muted diagnostic wake ran for the session; its reply is not presented. The
             # policy read binds the routed profile; delivery itself stays in the launch scope.
