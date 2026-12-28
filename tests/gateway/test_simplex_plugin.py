@@ -296,6 +296,12 @@ async def test_standalone_send_defaults_to_local_daemon(monkeypatch):
         async def send(self, payload):
             sent_payloads.append(json.loads(payload))
 
+        async def recv(self):
+            return json.dumps({
+                "corrId": sent_payloads[-1]["corrId"],
+                "resp": {"type": "newChatItems", "chatItems": [{"chatItem": {"meta": {"itemId": 42}}}]},
+            })
+
     def fake_connect(url, **kwargs):
         assert url == "ws://127.0.0.1:5225"
         assert kwargs["open_timeout"] == 10
@@ -306,12 +312,112 @@ async def test_standalone_send_defaults_to_local_daemon(monkeypatch):
     monkeypatch.setattr(websockets, "connect", fake_connect)
 
     result = await _standalone_send(pconfig, "contact-42", "hi")
-    assert result == {"success": True, "platform": "simplex", "chat_id": "contact-42"}
+    assert result == {"success": True, "platform": "simplex", "chat_id": "contact-42", "message_id": "42"}
     assert sent_payloads[0]["cmd"].startswith("/_send @contact-42 json ")
     msg_content = json.loads(
         sent_payloads[0]["cmd"].split(" json ", 1)[1]
     )[0]["msgContent"]
     assert msg_content == {"type": "text", "text": "hi"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case",
+    ["rejected", "connect_error", "timeout", "closed_after_write", "send_error", "empty_reply", "missing_url"],
+)
+async def test_standalone_send_reports_delivery_outcome(monkeypatch, case):
+    import websockets
+    from gateway.platforms._shared import delivery_state
+
+    monkeypatch.delenv("SIMPLEX_WS_URL", raising=False)
+    monkeypatch.setattr(_simplex, "_SEND_REPLY_TIMEOUT", 0.05)
+    pconfig = MagicMock()
+    pconfig.extra = {"ws_url": ""} if case == "missing_url" else {}
+
+    class DummyWs:
+        def __init__(self):
+            self.corr_id = ""
+
+        async def __aenter__(self):
+            if case == "connect_error":
+                raise ConnectionRefusedError("refused")
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return None
+
+        async def send(self, payload):
+            if case == "send_error":
+                raise RuntimeError("broken pipe")
+            self.corr_id = json.loads(payload)["corrId"]
+
+        async def recv(self):
+            if case == "timeout":
+                await asyncio.Event().wait()
+            if case == "closed_after_write":
+                raise RuntimeError("socket closed")
+            if case == "empty_reply":
+                return json.dumps({"corrId": self.corr_id, "resp": None})
+            return json.dumps({
+                "corrId": self.corr_id,
+                "resp": {
+                    "type": "chatCmdError",
+                    "chatError": {"type": "contactNotReady", "contact": {"localDisplayName": "Alice Secret"}},
+                },
+            })
+
+    monkeypatch.setattr(websockets, "connect", lambda url, **kwargs: DummyWs())
+    result = await _standalone_send(pconfig, "42", "hello")
+    assert result.get("error")
+    if case == "rejected":
+        assert result["delivery"] == "none"
+        assert result["permanent"] is True
+        assert delivery_state(result) == "none"
+        assert "contactNotReady" in result["error"]
+        assert "Alice Secret" not in result["error"]
+    elif case in ("connect_error", "missing_url"):
+        assert result.get("retryable") is True
+        assert delivery_state(result) == "none"
+    else:
+        assert result["delivery"] == "uncertain"
+        assert delivery_state(result) == "uncertain"
+
+
+@pytest.mark.asyncio
+async def test_standalone_send_skips_noise_and_accepts_reply_without_item_id(monkeypatch):
+    monkeypatch.delenv("SIMPLEX_WS_URL", raising=False)
+    pconfig = MagicMock()
+    pconfig.extra = {}
+
+    class DummyWs:
+        def __init__(self):
+            self.corr_id = ""
+            self.frames: list[str] = []
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return None
+
+        async def send(self, payload):
+            self.corr_id = json.loads(payload)["corrId"]
+            self.frames = [
+                "not-json",
+                json.dumps("hello"),
+                json.dumps([1, 2]),
+                json.dumps(None),
+                json.dumps({"corrId": "other", "resp": {"type": "chatCmdError"}}),
+                json.dumps({"corrId": self.corr_id, "resp": {"type": "newChatItems", "chatItems": []}}),
+            ]
+
+        async def recv(self):
+            return self.frames.pop(0)
+
+    import websockets
+    monkeypatch.setattr(websockets, "connect", lambda url, **kwargs: DummyWs())
+    result = await _standalone_send(pconfig, "42", "hello")
+    assert result == {"success": True, "platform": "simplex", "chat_id": "42"}
 
 
 @pytest.mark.asyncio
@@ -674,3 +780,65 @@ async def test_relative_file_path_without_base_warns_once(caplog):
     assert dispatched[1].media_urls == ["voice_2.m4a"]
     warnings = [r for r in caplog.records if "files_folder" in r.getMessage()]
     assert len(warnings) == 1
+
+
+# ---------------------------------------------------------------------------
+# Late outbound delivery status logging (chatItemsStatusesUpdated)
+# ---------------------------------------------------------------------------
+
+def _status_update_event(item_status: dict, *, item_id: int = 101, contact_id: int = 42, display_name: str = "Alice Secret") -> dict:
+    return {
+        "resp": {
+            "type": "chatItemsStatusesUpdated",
+            "chatItems": [{
+                "chatInfo": {"contact": {"contactId": contact_id, "localDisplayName": display_name}},
+                "chatItem": {"meta": {"itemId": item_id, "itemStatus": item_status}},
+            }],
+        }
+    }
+
+
+@pytest.mark.asyncio
+async def test_chat_items_statuses_updated_logs_failures_without_user_text(caplog):
+    import logging as _logging
+
+    adapter = _adapter_with_ws()
+    with caplog.at_level(_logging.INFO, logger=_simplex.__name__):
+        await adapter._handle_event(
+            _status_update_event(
+                {"type": "sndError", "agentError": {"type": "other", "sndError": "secret relay detail"}},
+                item_id=101,
+                contact_id=42,
+                display_name="Alice Secret",
+            )
+        )
+        await adapter._handle_event(_status_update_event({"type": "sndErrorAuth"}, item_id=102, contact_id=42))
+        await adapter._handle_event(_status_update_event({"type": "sndWarning"}, item_id=103, contact_id=42))
+
+    warnings = [r for r in caplog.records if r.levelno == _logging.WARNING]
+    infos = [r for r in caplog.records if r.levelno == _logging.INFO]
+    assert len(warnings) == 2
+    assert "item=101" in warnings[0].getMessage()
+    assert "status=sndError" in warnings[0].getMessage()
+    assert "reason=other" in warnings[0].getMessage()
+    assert "secret relay detail" not in warnings[0].getMessage()
+    assert "Alice Secret" not in warnings[0].getMessage()
+    assert "chat=42" not in warnings[0].getMessage()
+    assert "item=102" in warnings[1].getMessage()
+    assert "reason=auth" in warnings[1].getMessage()
+    assert len(infos) == 1
+    assert "item=103" in infos[0].getMessage()
+    assert "status=sndWarning" in infos[0].getMessage()
+    assert "reason=unknown" in infos[0].getMessage()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status_type", ["sndNew", "sndSent", "sndRcvd"])
+async def test_chat_items_statuses_updated_ignores_non_error_statuses(caplog, status_type):
+    import logging as _logging
+
+    adapter = _adapter_with_ws()
+    with caplog.at_level(_logging.INFO, logger=_simplex.__name__):
+        await adapter._handle_event(_status_update_event({"type": status_type}))
+
+    assert caplog.records == []
