@@ -44,7 +44,7 @@ import type { SessionInfo } from '@/types/hermes'
 
 import { dropAgentSidebarPreferences, migrateAgentSidebarPreferences } from './agent-sidebar-preferences'
 import { bindClosedTabScope, dropClosedTabs, pushClosedTab, reopenLastClosedTab } from './closed-tabs'
-import { migrateQueuedLaunchPicksForProfile } from './composer-queued-pick'
+import { clearPendingModelPicks, migrateQueuedLaunchPicksForProfile } from './composer-queued-pick'
 import { dropStatusDrawersForProfile, migrateStatusDrawersForProfile } from './composer-status-drawer'
 import { registryConnectionKind } from './connection-registry-state'
 import { dropDesktopMetricsForProfile, migrateDesktopMetricsForProfile } from './desktop-metrics'
@@ -900,10 +900,10 @@ export function releaseSessionTranscript(runtimeId: string, state?: ClientSessio
 }
 
 export function dropSessionState(runtimeId: string) {
-  // Disarm the watchdog — a dropped runtime must not fire a stale clear later.
   // Settle-grace entries are keyed by stored id and self-expire; leave them so
   // a just-finished session's row survives merge eviction even if its tile or
   // cached runtime is dropped in the meantime.
+  clearPendingModelPicks(runtimeId)
   clearWatchdog(runtimeId)
   clearEventSilence(runtimeId)
   clearSessionProviderWait(runtimeId)
@@ -928,12 +928,12 @@ export function dropSessionState(runtimeId: string) {
  *  wiped gateway's sessions must not fire stale clears or linger in the
  *  sidebar merge keep-set after the switch. */
 export function clearAllSessionStates() {
+  clearPendingModelPicks()
   for (const armed of sessionWatchdogTimers.values()) {
     clearTimeout(armed.timer)
   }
 
   sessionWatchdogTimers.clear()
-
   for (const armed of sessionEventSilenceTimers.values()) {
     clearTimeout(armed.timer)
   }
