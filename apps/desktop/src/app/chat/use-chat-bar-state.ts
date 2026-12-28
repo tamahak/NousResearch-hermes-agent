@@ -4,6 +4,7 @@ import type * as React from 'react'
 import { useMemo } from 'react'
 
 import type { HermesGateway } from '@/hermes'
+import { useI18n } from '@/i18n'
 import { quickModelOptions } from '@/lib/chat-runtime'
 import { currentModelCapabilities, modelOptionsQueryKey, requestModelOptions } from '@/lib/model-options'
 
@@ -38,6 +39,8 @@ export function useChatBarState({
   reasoningMenuContent,
   requestModelOptionsForOwner
 }: ChatBarStateOptions): ChatBarState {
+  const { t } = useI18n()
+
   const modelOptionsQuery = useQuery<ModelOptionsResult>({
     queryKey: modelOptionsQueryKey(
       modelOptionsProfile || activeGatewayProfile,
@@ -83,7 +86,7 @@ export function useChatBarState({
       },
       tools: {
         enabled: true,
-        label: 'Add context'
+        label: t.composer.addContext
       },
       voice: {
         enabled: true,
@@ -100,7 +103,8 @@ export function useChatBarState({
       reasoningMenuContent,
       supportsFast,
       supportsReasoning,
-      supportsUltrafast
+      supportsUltrafast,
+      t.composer.addContext
     ]
   )
 }

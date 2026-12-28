@@ -2,7 +2,7 @@ import { useStore } from '@nanostores/react'
 import { type CSSProperties, useContext } from 'react'
 
 import { ChatHeaderIdentitySlot } from '@/components/chat-header-identity-slot'
-import { NEW_SESSION_TITLE, sessionTitle } from '@/lib/chat-runtime'
+import { newSessionTitle, sessionTitle } from '@/lib/chat-runtime'
 import { cn } from '@/lib/utils'
 import { $pinnedSessionIds } from '@/store/layout'
 import { $profiles } from '@/store/profile'
@@ -42,7 +42,7 @@ function chatHeaderTitle(
 
   const scoped = selectedSessionId ? botChatScopes[selectedSessionId]?.workspaceTabTitle : undefined
 
-  return scoped || NEW_SESSION_TITLE
+  return scoped || newSessionTitle()
 }
 
 /** Pins live on the durable lineage-root id, but selectedSessionId is the live
