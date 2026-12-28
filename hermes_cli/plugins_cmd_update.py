@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from hermes_cli.plugin_catalog import refresh_catalog_once
+from utils.urls import strip_url_credentials
 
 
 def _pc():
@@ -266,7 +267,7 @@ def cmd_adopt(name: str) -> None:
     _pc()._write_install_metadata(metadata)
     console.print(
         f"[green]✓[/green] Adopted [bold]{name}[/bold] "
-        f"(source: {prov.origin_url}, revision: {revision[:12] or 'unknown'}). "
+        f"(source: {strip_url_credentials(prov.origin_url)}, revision: {revision[:12] or 'unknown'}). "
         "It is now a tracked git install."
     )
 
