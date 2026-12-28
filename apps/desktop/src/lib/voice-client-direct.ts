@@ -314,6 +314,15 @@ export function isSttSilenceHallucination(
  * dictation UI in "transcribing" forever — the browser applies no timeout of
  * its own to a POST that never answers.
  */
+class SttHttpError extends Error {
+  constructor(
+    message: string,
+    readonly status: number
+  ) {
+    super(message)
+  }
+}
+
 async function sttFetch(stt: DirectSttConfig, url: string, init: RequestInit): Promise<string> {
   const seconds = sttTimeoutSeconds(stt)
   const controller = new AbortController()
@@ -326,7 +335,10 @@ async function sttFetch(stt: DirectSttConfig, url: string, init: RequestInit): P
     const body = await response.text()
 
     if (!response.ok) {
-      throw new Error(`${sttLabel(stt)} STT error (HTTP ${response.status}): ${providerErrorBody(body)}`)
+      throw new SttHttpError(
+        `${sttLabel(stt)} STT error (HTTP ${response.status}): ${providerErrorBody(body)}`,
+        response.status
+      )
     }
 
     return body
@@ -392,11 +404,25 @@ export async function transcribeAudioClientDirect(audio: Blob, owner?: ResolvedO
       form.set('language', stt.language)
     }
 
-    const body = await sttFetch(stt, `${stt.base_url.replace(/\/+$/, '')}/audio/transcriptions`, {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${stt.api_key}` },
-      body: form
-    })
+    let body: string
+
+    try {
+      body = await sttFetch(stt, `${stt.base_url.replace(/\/+$/, '')}/audio/transcriptions`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${stt.api_key}` },
+        body: form
+      })
+    } catch (error) {
+      // OpenAI answers 404 for a model it has shut down. The gateway knows the
+      // replacement, so relay this take and re-read the config for the next one.
+      if (stt.provider === 'openai' && error instanceof SttHttpError && error.status === 404) {
+        clearVoiceClientConfigCache()
+
+        return null
+      }
+
+      throw error
+    }
 
     const transcript = transcriptFromOpenAiMultipartBody(body)
 

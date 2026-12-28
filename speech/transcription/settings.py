@@ -62,6 +62,10 @@ STT_MODEL_CONFIG_KEY = {"elevenlabs": "model_id"}
 OPENAI_MODELS = frozenset(STT_MODEL_CATALOG["openai"])
 GROQ_MODELS = frozenset(STT_MODEL_CATALOG["groq"])
 RETIRED_GROQ_MODELS = frozenset({"distil-whisper-large-v3-en"})
+# OpenAI shuts these down on 2027-02-26 and names ``gpt-transcribe`` as the replacement
+# (developers.openai.com/api/docs/deprecations). They keep being used until OpenAI refuses them.
+RETIRING_OPENAI_MODELS = frozenset({"whisper-1", "gpt-4o-mini-transcribe", "gpt-4o-transcribe"})
+OPENAI_SUCCESSOR_MODEL = "gpt-transcribe"
 
 # Providers with native handlers. ``agent.transcription_registry`` rejects plugins registering
 # under these names, and the dispatcher short-circuits them before command/plugin lookup.

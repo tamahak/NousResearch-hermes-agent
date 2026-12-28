@@ -124,6 +124,18 @@ describe('transcribeAudioClientDirect', () => {
     expect(form.get('response_format')).toBe('json')
   })
 
+  it('relays a take whose OpenAI model was shut down, then asks the gateway again', async () => {
+    const api = mockDesktopApi({ ok: true, stt: { ...directStt, provider: 'openai', model: 'whisper-1' }, tts: relay })
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response('{"error":{"message":"The model `whisper-1` has been deprecated"}}', { status: 404 }))
+    )
+
+    expect(await transcribeAudioClientDirect(new Blob(['x'], { type: 'audio/webm' }))).toBeNull()
+    await transcribeAudioClientDirect(new Blob(['x'], { type: 'audio/webm' }))
+    expect(api).toHaveBeenCalledTimes(2)
+  })
+
   it('unwraps Mistral Voxtral JSON instead of dumping it into the composer', async () => {
     mockDesktopApi({
       ok: true,
