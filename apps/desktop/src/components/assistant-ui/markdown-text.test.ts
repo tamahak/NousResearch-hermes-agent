@@ -1,6 +1,41 @@
+import remarkGfm from 'remark-gfm'
+import remarkParse from 'remark-parse'
+import { unified } from 'unified'
 import { describe, expect, it } from 'vitest'
 
+import { createMemoizedMathPlugin } from '@/lib/katex-memo'
 import { preprocessMarkdown } from '@/lib/markdown-preprocess'
+
+interface MdNode {
+  children?: MdNode[]
+  type: string
+  value?: string
+}
+
+// The math plugin markdown-text.tsx wires into the chat renderer.
+const chatMathPlugin = createMemoizedMathPlugin({ singleDollarTextMath: true }).remarkPlugin as [never, never]
+
+function renderedInlineMath(source: string): string[] {
+  const out: string[] = []
+
+  const walk = (node: MdNode) => {
+    if (node.type === 'inlineMath') {
+      out.push(node.value ?? '')
+    }
+
+    node.children?.forEach(walk)
+  }
+
+  walk(
+    unified()
+      .use(remarkParse)
+      .use(remarkGfm)
+      .use(...chatMathPlugin)
+      .parse(source) as unknown as MdNode
+  )
+
+  return out
+}
 
 describe('preprocessMarkdown', () => {
   it('strips inline accidental triple-backtick starts', () => {
@@ -481,6 +516,62 @@ describe('preprocessMarkdown', () => {
       'R\\$800 mil, dos quais R\\$ 9.876,54 pagos.'
     )
     expect(preprocessMarkdown('US$ 1,200 vs AU$ 40')).toBe('US\\$ 1,200 vs AU\\$ 40')
+  })
+
+  // Prices and shell variables stay text and real math stays math, read from
+  // the parsed tree (preprocess + the chat's math parser).
+  it.each<[string, string[]]>([
+    ['Probability is $2/3$ and fee is $7.', ['2/3']],
+    ['$4$ and $10', ['4']],
+    ['$5-$10', []],
+    ['$5 and $x$', ['x']],
+    ['Costs $5 + tax; formula is $x$.', ['x']],
+    ['Costs $5 = base rate; formula is $x$.', ['x']],
+    ['Costs $5; delta is $-x$.', ['-x']],
+    ['Costs $5; result is $(x+1)$.', ['(x+1)']],
+    ['Costs $5; set is $[1,2]$.', ['[1,2]']],
+    ['$1,299 total', []],
+    ['already \\$5', []],
+    ['Costs $5; outcome is $4\\in A$.', ['4\\in A']],
+    ['Saldo R$ 1.000 e diferença R$ 200.', []],
+    ['R$800 mil, dos quais R$ 9.876,54 pagos.', []],
+    ['US$ 1,200 vs AU$ 40', []],
+    ['$HOME and $PATH', []],
+    ['between 5$ and 10$ each', []],
+    ['Price is $5 per seat, or $ 4 per seat billed yearly', []],
+    ['- $5\n- **$x$2**', []],
+    ['| a | b |\n| - | - |\n| $5 | **$x$2** |', []],
+    ['| $5 per seat, **$x$2** promo |\n| - |', []],
+    ['صرف 259.70$ خلال 7 أيام، والبيعة 21.64$', []],
+    ['$TSLA up, $AAPL down', []],
+    ['$TSLA/$AAPL and $NVDA-$AMD', []],
+    ['($TSLA) and ($AAPL), **$NVDA** and **$AMD**', []],
+    ['export PATH=$HOME/bin:$PATH', []],
+    ['`x` "$HOME" "$PATH", then \'$A\' and \'$B\'', []],
+    ['${HOME}/${USER}', []],
+    ['costs 5 $ and 10 $ each', []],
+    ['$ 4 per seat or $ 5 per desk', []],
+    ['$x^2$, $\\alpha$, $n$ and the $n$th', ['x^2', '\\alpha', 'n', 'n']],
+    ["$x$/$y$, $N$-$M$, ($a$):($b$), $f'$s", ['x', 'y', 'N', 'M', 'a', 'b', "f'"]],
+    ['$A^*$algebra and $Cl^-$ions', ['A^*', 'Cl^-']],
+    ['$ x^2 $ and $ n $', ['x^2', 'n']],
+    ['- More $ 1/2 $ and $ 3 - 2 $.', ['1/2', '3 - 2']],
+    ['$ f(x) $, $ n / 2 $ and $ 42 $', ['f(x)', 'n / 2', '42']],
+    ['from 5 $ - 10 $, 5 $ + 10 $ or 5 $ a 10 $ each', []],
+    ['$ 5 - $ 10 per seat, 5 $ and/or 10 $ each', []],
+    ['$ x ≤ 5 $, $ a ± b $, $ x ∈ A $, $ a, b $ and $ f(x, y) $', ['x ≤ 5', 'a ± b', 'x ∈ A', 'a, b', 'f(x, y)']],
+    ['5 $ − 10 $, 5 $ → 10 $ or 5 $ ~ 10 $', []],
+    ['An $n-$dimensional space, $C*$algebras and the $-$sign', ['n-', 'C*', '-']],
+    ['使用``env``查看$HOME和$PATH，再用`echo`', []]
+  ])('renders %j with inline math %j and every other dollar as text', (input, math) => {
+    expect(renderedInlineMath(preprocessMarkdown(input))).toEqual(math)
+  })
+
+  it('leaves dollars inside inline code spans exactly as written', () => {
+    const input = "the carrier's `$260.02` invoice is `$185.73` weight charge plus `$74.29` fuel"
+
+    expect(preprocessMarkdown(input)).toBe(input)
+    expect(preprocessMarkdown('run `` `echo $5` `` now')).toContain('`echo $5`')
   })
 
   it('leaves spaced inline math alone — a space-then-digit is only currency after a letter', () => {
