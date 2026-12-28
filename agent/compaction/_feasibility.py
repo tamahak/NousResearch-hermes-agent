@@ -309,6 +309,8 @@ def check_compression_model_feasibility(agent: Any) -> None:
             )
             if fb_client is not None and fb_model:
                 client, aux_model = fb_client, fb_model
+                if fb_label.startswith("main-agent(") and _aux_cfg_provider not in ("", "auto"):
+                    _emit_feasibility_notice(agent, f"⚠ Compression provider '{_aux_cfg_provider}' is unavailable; using the main model {fb_model}.")
                 if "(" in fb_label and fb_label.endswith(")"):
                     _aux_cfg_provider = fb_label.rsplit("(", 1)[1][:-1]
         if client is None or not aux_model:
