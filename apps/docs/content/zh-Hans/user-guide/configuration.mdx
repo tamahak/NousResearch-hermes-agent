@@ -1269,8 +1269,10 @@ display:
 display:
   runtime_footer:
     enabled: true
-    fields: ["model", "context_pct", "cwd"]   # 支持字段：model、context_pct、cwd
+    fields: ["model", "context_pct", "cwd"]   # 默认字段，可按需添加 tokens
 ```
+
+将 `fields` 设为 `["model", "tokens"]`，可在模型名后显示本轮各次调用的用量，例如 `usage:t=1,225 i=1,200 (300 cached) o=25 (5 reasoning)`。总数（`t`）等于输入（`i`）和输出（`o`）之和。缓存读取已计入输入，推理用量已计入输出。只有上报了正数时才显示相应明细。本轮用量为零、没有可用计数或通过代理转发到远端 Hermes 网关时，页脚会省略 `tokens`。
 
 `/footer` 斜杠命令在任何会话中运行时切换此功能。
 
