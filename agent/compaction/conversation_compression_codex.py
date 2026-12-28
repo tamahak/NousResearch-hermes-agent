@@ -126,7 +126,7 @@ def _compress_context_via_codex_app_server(
         # price or codex's post-install estimate (inputTokens=0). Account it, but leave the verdict to the
         # next real turn; minimal test engines may lack update_from_response.
         if hasattr(agent.context_compressor, "update_from_response"):
-            _record_codex_app_server_usage(agent, result, messages=messages, adjudicate=False)
+            _record_codex_app_server_usage(agent, result, messages=messages, adjudicate=False, report_job_usage=False)
     _reset_read_dedup_caches(task_id, session_id=agent.session_id or "")
     logger.info(
         "codex app-server compaction done: session=%s thread=%s turn=%s", _sid,
