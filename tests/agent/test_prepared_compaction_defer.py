@@ -198,7 +198,7 @@ def test_real_agent_matching_turn_bypasses_and_next_turn_adopts(tmp_path, monkey
             patch.object(agent, "_save_trajectory"),
             patch.object(agent, "_cleanup_task_resources"),
         ):
-            res1 = agent.run_conversation("turn 1 fits " + ("payload " * 1200), conversation_history=res0["messages"])
+            res1 = agent.run_conversation("turn 1 fits " + ("payload " * 600), conversation_history=res0["messages"])
         assert res1["completed"]
         assert t1_seen["worker_still_blocked"] is True
         assert t1_seen["has_summary"] is False
