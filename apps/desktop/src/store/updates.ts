@@ -51,6 +51,7 @@ import { cloudOwnsUpdates, updateTargetFor } from '@/store/cloud-updates'
 import { $connectionsRegistry } from '@/store/connections'
 import { reconnectGateway } from '@/store/gateway-reconnect'
 import { recordIaAction } from '@/store/ia-metrics'
+import { startMachineUpdateFollowing, stopMachineUpdateFollowing } from '@/store/machine-update-progress'
 import { refreshMachineVersions, startMachineVersionWatch, stopMachineVersionWatch } from '@/store/machine-versions'
 import { $notifications, dismissNotification, notify } from '@/store/notifications'
 import { $connection } from '@/store/session'
@@ -1862,6 +1863,7 @@ export function startUpdatePoller(): void {
 
   pollerStarted = true
   startMachineVersionWatch({ backendStatus: $backendUpdateStatus, clientStatus: $updateStatus })
+  startMachineUpdateFollowing()
   runPassiveChecks()
   lastVersionScopeKey = versionScopeKey()
   void refreshDesktopVersion()
@@ -1925,6 +1927,7 @@ export function stopUpdatePoller(): void {
   versionScopeUnsub?.()
   versionScopeUnsub = null
   stopMachineVersionWatch()
+  stopMachineUpdateFollowing()
   lastConnectionKey = undefined
   lastVersionScopeKey = undefined
   versionRequestSeq++
