@@ -1107,6 +1107,23 @@ class HandoffAndInflightMixin:
         from agent.compaction.attempt import native_anthropic_tail_prices
         return native_anthropic_tail_prices(self)
 
+    def _active_turn_exceeds_budget(self, messages: list[dict[str, Any]], head_end: int,
+                                    user_idx: int, anchor: int, ceiling: int) -> bool:
+        """Apply the tail walk's wire accounting to a candidate mid-turn split."""
+        from agent.compaction.attempt import _estimate_msg_budget_tokens
+
+        start = anchor
+        if _estimate_msg_budget_tokens(messages[user_idx]) > ceiling:
+            # Normally keep an oversized request in the tail. If anchoring leaves only
+            # standalone handoffs, the scan drops every row and no summary can run.
+            # Allow verbatim replay only if the tool work alone overflows the budget.
+            if user_idx == head_end or any(
+                self._strip_context_summary_handoff_message(row) is not None for row in messages[head_end:user_idx]
+            ):
+                return False
+            start = user_idx + 1
+        return self._walk_tail_budget(messages, start, ceiling, 0, cut_at_break=False)[0] > start
+
     def _find_tail_cut_by_tokens(
         self, messages: list[dict[str, Any]], head_end: int, token_budget: int | None = None,
         *, allow_split_turn: bool = True,
@@ -1168,21 +1185,13 @@ class HandoffAndInflightMixin:
             # The handoff can restate text, but cannot replace an audio, image,
             # or unknown structured input with its text-only projection.
             and _is_text_only_content(messages[last_user_idx].get("content"))
-            # A single oversized user message is indivisible and must stay verbatim in the tail; this
-            # exception is only for aggregate turn growth after a normally sized opening request.
-            and _estimate_msg_budget_tokens(messages[last_user_idx]) <= soft_ceiling
-            # The token ceiling is the only size guard: the request is restated verbatim after the
-            # handoff, so a character cap only pinned long requests (e.g. /goal prompts) in place.
             # Only split when there is real turn body to summarize: if the oversized weight is the
             # active turn's own newest group, the pre-anchor cut retains it anyway, so taking the
             # active request out of the tail buys no reclaim and loses the #10896 anchor.
             and any(messages[i].get("tool_calls") for i in range(last_user_idx, cut_idx))
-            # ...and only when the anchored region really is over the ceiling: a short transcript
-            # (whole session under the budget) anchors for free, so the exception must not fire.
-            # Measured with the walk's own accounting (#84371), not a second thought-charge rule.
-            and self._walk_tail_budget(
-                messages, user_anchored_cut, soft_ceiling, 0, cut_at_break=False
-            )[0] > user_anchored_cut
+            and self._active_turn_exceeds_budget(
+                messages, head_end, last_user_idx, user_anchored_cut, soft_ceiling,
+            )
         ):
             split_oversized_turn = True
             if not self.quiet_mode:
