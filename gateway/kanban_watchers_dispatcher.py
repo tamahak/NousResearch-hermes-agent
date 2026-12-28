@@ -10,10 +10,11 @@ from __future__ import annotations
 import contextlib
 import sqlite3
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Optional
 
+from hermes_cli.kanban_limits.concurrency import normalize_profile_cap_overrides
 from gateway.kanban_watchers_common import _board_slugs, _cap_int, _positive_int_setting, logger
 
 
@@ -33,8 +34,7 @@ _CORRUPT_DB_MARKERS = ("file is not a database", "database disk image is malform
 class _DispatcherSettings:
     """``kanban.*`` dispatch settings, resolved at boot.
 
-    The concurrency caps (``max_spawn``, ``max_in_progress``,
-    ``max_in_progress_per_profile``) are re-read every tick by
+    The concurrency caps and per-profile overrides are re-read every tick by
     :meth:`_KanbanDispatcher.refresh_caps`; everything else needs a restart.
     """
 
@@ -46,6 +46,7 @@ class _DispatcherSettings:
     reconcile_orphans: bool
     default_assignee: Optional[str]
     max_in_progress_per_profile: Optional[int]
+    max_in_progress_per_profile_overrides: dict[str, int] = field(default_factory=dict)
 
 
 def _resolve_dispatcher_settings(kanban_cfg: dict, kb: Any) -> _DispatcherSettings:
@@ -119,6 +120,8 @@ def _resolve_dispatcher_settings(kanban_cfg: dict, kb: Any) -> _DispatcherSettin
         # Per-profile concurrency cap: no single profile's local model / API
         # quota / browser pool gets overwhelmed by a fan-out.
         max_in_progress_per_profile=_positive_int_setting(kanban_cfg, "max_in_progress_per_profile"),
+        max_in_progress_per_profile_overrides=normalize_profile_cap_overrides(
+            kanban_cfg.get("max_in_progress_per_profile_overrides")),
     )
 
 
@@ -140,15 +143,22 @@ def _positive_cap(key: str, raw: Any) -> Optional[int]:
     return value
 
 
+def _live_overrides(raw: Any) -> dict[str, int]:
+    if raw is not None and not isinstance(raw, dict):
+        raise _UntrustedCapRead("kanban.max_in_progress_per_profile_overrides must be a mapping")
+    return normalize_profile_cap_overrides(raw)
+
+
 _LIVE_CAP_PARSERS = {
     "max_spawn": _spawn_cap,
     "max_in_progress": lambda raw: _kbd().resolve_max_in_progress(_positive_cap("max_in_progress", raw)),
     "max_in_progress_per_profile": lambda raw: _positive_cap("max_in_progress_per_profile", raw),
+    "max_in_progress_per_profile_overrides": _live_overrides,
 }
 
 
 def _live_caps(load_config) -> dict:
-    """The three caps from a fresh config read; raises ``_UntrustedCapRead`` instead of guessing."""
+    """The concurrency caps from a fresh config read; raises ``_UntrustedCapRead`` instead of guessing."""
     from hermes_cli.config import get_config_path, read_raw_config
     from hermes_cli.config_backend import config_cache_version_or_none
     from hermes_cli.config_read_errors import FailedConfigRead
@@ -181,6 +191,10 @@ def _live_caps(load_config) -> dict:
     raw_kanban = raw.get("kanban") or {}
     dropped = [key for key in _LIVE_CAP_PARSERS if key not in managed_keys
                and raw_kanban.get(key) is not None and kanban_cfg.get(key) is None]
+    # An interleaved empty load replaces this mapping with its empty default.
+    overrides = "max_in_progress_per_profile_overrides"
+    if overrides not in managed_keys and raw_kanban.get(overrides) and kanban_cfg.get(overrides) == {}:
+        dropped.append(overrides)
     if dropped:
         raise _UntrustedCapRead(f"the load lost kanban.{dropped[0]} that config.yaml sets (a save interleaved it)")
     return {key: parse(kanban_cfg.get(key)) for key, parse in _LIVE_CAP_PARSERS.items()}
