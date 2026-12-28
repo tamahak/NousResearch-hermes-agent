@@ -330,6 +330,27 @@ def sync_rewritten_tool_rows(agent, batch: list[dict], contents_before: list[Any
     return int(written)
 
 
+def _reloaded_row(agent, msg: dict) -> bool:
+    """A row this turn did not produce. With a ``message_uid`` it may be stored history whose private fields (the
+    durability marker included) were lost in a handoff to an agent that never wrote it (restart, cache rebuild)."""
+    token = getattr(agent, "_current_turn_token", None)
+    return (msg is not getattr(agent, "_current_turn_staged", None)
+            and msg is not getattr(agent, "_pending_cli_user_message", None)
+            and not (token is not None and msg.get(TURN_TOKEN) == token))
+
+
+def stamp_loaded_history(agent, messages: list[dict], conversation_history: Optional[list[dict]]) -> None:
+    """Mark the loaded history rows in *messages* durable ahead of the turn-start flush, by its rule, for a step
+    that replaces the dicts first: the flush knows an unmarked history row only by object identity."""
+    if (getattr(agent, "_persist_disabled", False)
+            or getattr(agent, "_session_row_replay_pending", None) == getattr(agent, "session_id", None)):
+        return
+    history_ids = {id(item) for item in conversation_history or [] if isinstance(item, dict)}
+    for msg in messages:
+        if id(msg) in history_ids and not msg.get(_PERSIST_AFTER_ADMISSION_INTERRUPT):
+            msg[_DB_PERSISTED_MARKER] = True
+
+
 def _db_flush_collect(agent, messages: list[dict], conversation_history: Optional[list[dict]],
                       replay_history: bool = False):
     """Scan for un-flushed messages; returns ``(rows, msgs)`` to write in one transaction. ``replay_history``
@@ -343,8 +364,8 @@ def _db_flush_collect(agent, messages: list[dict], conversation_history: Optiona
     batch_rows: list[dict[str, Any]] = []
     batch_msgs: list[dict] = []
     tool_uid_owners: dict = {}  # tool_call_uid_from_history memo; the scanned dicts outlive this loop
-    # Uids proven ours (durable, or reserved for a batch) let the writer skip a re-sent copy; it skips only an
-    # ACTIVE row with the same replay payload, checked inside the write transaction.
+    # A uid proven ours (durable, or reserved for a batch) or carried by a reloaded row lets the writer skip a re-sent
+    # copy; it skips only an ACTIVE row with the same replay payload, checked inside the write transaction.
     store_uids, pending = _db_flush_uid_sets(agent)
     for msg_idx in range(_db_flush_scan_start(agent, messages), len(messages)):
         msg = messages[msg_idx]
@@ -391,7 +412,7 @@ def _db_flush_collect(agent, messages: list[dict], conversation_history: Optiona
             if (tool_uid := tool_call_uid_from_history(messages, msg_idx, tool_uid_owners)) is not None:
                 msg[TOOL_CALL_UID] = tool_uid
         row = _db_flush_row(agent, msg, ov_idx == msg_idx or msg is pending_cli_message)
-        if uid is not None and uid in store_uids:
+        if uid is not None and (uid in store_uids or _reloaded_row(agent, msg)):
             row[RESTORED_FROM_STORE] = True
             if uid in pending:
                 row[TOOL_WRITE_RETRY] = True
