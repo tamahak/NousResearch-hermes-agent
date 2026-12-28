@@ -10,8 +10,10 @@ error; callers must reject it before fuzzy matching can apply the ambiguous text
 Quote correction retains its separate consistency checks. Successful corrections
 return a note for the tool result; already-exact anchors are left unchanged.
 """
+import bisect
 import re
-from typing import Optional
+from collections import Counter
+from typing import NamedTuple, Optional
 
 _BACKSLASH_RUN_RE = re.compile(r"\\+")
 
@@ -120,17 +122,184 @@ def maybe_correct_quote_escaping(old_string: str, new_string: str, content: str)
     return stripped_old, _strip_spurious_quote_escapes(new_string)
 
 
+# The one escape recognizer. Every backslash escape is a single token, so the second half of
+# ``\\u4f60`` (a literal backslash + "u4f60") is never read as an escape of its own.
+_HEX = "[0-9a-fA-F]"
+_ESCAPE_TOKEN_RE = re.compile(
+    rf"\\u[dD][89abAB]{_HEX}{{2}}\\u[dD][c-fC-F]{_HEX}{{2}}|\\u{_HEX}{{4}}|\\[\\'\"/bfnrtv0]")
+_ODD_BACKSLASH_BEFORE_NON_ASCII_RE = re.compile(r"(?<!\\)(?:\\\\)*\\[^\x00-\x7f]")
+
+
+class _Decoded(NamedTuple):
+    """A source string with its non-ASCII ``\\uXXXX`` escapes decoded. ASCII escapes stay spelled
+    out: they are not the drift this repairs and ``\\u0022`` may be deliberate."""
+    text: str
+    tokens: list[tuple[int, int]]  # source span of every escape token
+    escapes: list[tuple[int, int, int]]  # (index in text, source start, source end) of each decoded one
+    lone_surrogate: bool
+
+    def source_index(self, index: int) -> int:
+        """Where ``text[index]`` starts in the source."""
+        k = bisect.bisect_left(self.escapes, (index,))
+        if not k:
+            return index
+        decoded_at, _start, end = self.escapes[k - 1]
+        return end + index - decoded_at - 1
+
+
+def _decode_unicode_escapes(source: str) -> _Decoded:
+    parts: list[str] = []
+    tokens: list[tuple[int, int]] = []
+    escapes: list[tuple[int, int, int]] = []
+    lone_surrogate = False
+    done = length = 0  # source consumed, text produced
+    for match in _ESCAPE_TOKEN_RE.finditer(source):
+        start, end = match.span()
+        tokens.append((start, end))
+        if match.group()[1] != "u":
+            continue
+        units = [int(digits, 16) for digits in match.group().split("\\u")[1:]]
+        if units[0] < 0x80:
+            continue
+        if len(units) == 1 and 0xD800 <= units[0] <= 0xDFFF:
+            lone_surrogate = True
+            continue
+        char = chr(units[0] if len(units) == 1 else 0x10000 + ((units[0] - 0xD800) << 10) + units[1] - 0xDC00)
+        parts += (source[done:start], char)
+        length += start - done
+        escapes.append((length, start, end))
+        length, done = length + 1, end
+    return _Decoded("".join([*parts, source[done:]]), tokens, escapes, lone_surrogate)
+
+
+def _file_spelling(content: str, decoded: str) -> Optional[str]:
+    """The single file spelling ``decoded`` occurs as, or None when there is none or it is
+    ambiguous: copies spelled differently, a slice that splits an escape token, or a literal
+    occurrence the escape-aware walk did not accept (str replacement would edit it too)."""
+    file = _decode_unicode_escapes(content)
+    spans: list[tuple[int, int]] = []
+    at = file.text.find(decoded)
+    while at != -1:
+        spans.append((file.source_index(at), file.source_index(at + len(decoded))))
+        at = file.text.find(decoded, at + len(decoded))
+    if not spans:
+        return None
+    spelling = content[slice(*spans[0])]
+    for start, end in spans:
+        if content[start:end] != spelling:
+            return None
+        for offset in (start, end):
+            k = bisect.bisect_left(file.tokens, (offset,)) - 1
+            if k >= 0 and offset < file.tokens[k][1]:
+                return None
+    literal = [m.start() for m in re.finditer(re.escape(spelling), content)]
+    return spelling if literal == [start for start, _ in spans] else None
+
+
+def _escape_non_ascii(text: str, upper: bool) -> Optional[str]:
+    """``text`` with non-ASCII chars spelled as ``\\uXXXX``; None when a backslash would fuse
+    with a generated escape or a char has no UTF-16 form."""
+    if _ODD_BACKSLASH_BEFORE_NON_ASCII_RE.search(text):
+        return None
+
+    def escape(match: re.Match) -> str:
+        digits = match.group().encode("utf-16-be").hex()
+        digits = digits.upper() if upper else digits
+        return "".join("\\u" + digits[i:i + 4] for i in range(0, len(digits), 4))
+    try:
+        return re.sub(r"[^\x00-\x7f]", escape, text)
+    except UnicodeEncodeError:
+        return None
+
+
+def _spelled_runs(text: str, escaped: bool) -> Counter[str]:
+    """Runs of adjacent non-ASCII characters ``text`` spells as escapes, or as literals."""
+    if not escaped:
+        return Counter(re.findall(r"[^\x00-\x7f]+", text))
+    decoded = _decode_unicode_escapes(text)
+    runs: list[str] = []
+    previous_end = -1
+    for at, start, end in decoded.escapes:
+        if start == previous_end:
+            runs[-1] += decoded.text[at]
+        else:
+            runs.append(decoded.text[at])
+        previous_end = end
+    return Counter(runs)
+
+
+def _adds_text(old_string: str, new_string: str, escaped: bool) -> bool:
+    """Whether new_string has more changed non-ASCII runs than old_string gives up. The anchor only
+    proves the spelling of text it holds: an added comment, raw string or ``\\u200b`` may be meant as sent."""
+    old, new = _spelled_runs(old_string, escaped), _spelled_runs(new_string, escaped)
+    return (new - old).total() > (old - new).total()
+
+
+def unicode_spelling_conflict(region: str, old_string: str, new_string: str) -> bool:
+    """Whether a loosely matched ``region`` spells text of old_string the other way (escapes vs
+    literal characters) and new_string would carry old_string's spelling into the file."""
+    def spelled(text: str) -> tuple[Counter[str], Counter[str]]:
+        decoded = _decode_unicode_escapes(text)
+        return Counter(decoded.text[at] for at, _, _ in decoded.escapes), Counter(re.findall(r"[^\x00-\x7f]", text))
+    (ours_escaped, ours_literal), (old_escaped, old_literal), (new_escaped, new_literal) = map(
+        spelled, (region, old_string, new_string))
+    return bool((new_escaped and (old_escaped - ours_escaped).keys() & ours_literal.keys())
+                or (new_literal and (old_literal - ours_literal).keys() & ours_escaped.keys()))
+
+
+def maybe_correct_unicode_escapes(old_string: str, new_string: str, content: str) -> tuple[str, str]:
+    """Match an anchor whose only difference from the file is how non-ASCII text is spelled:
+    ``\\u4f60\\u597d`` in old_string against ``你好`` on disk, or the reverse.
+
+    The recovered anchor must be one unambiguous file slice in one spelling, else both strings
+    are returned unchanged. new_string is rewritten into that spelling (escapes keep the file's
+    hex case); raises ``AmbiguousEscapeDriftError`` when it cannot be, or when it adds text whose
+    spelling the anchor does not prove.
+    """
+    crlf = "\n" in old_string and "\r" not in old_string and "\r\n" in content
+    if old_string in content or (crlf and old_string.replace("\n", "\r\n") in content):
+        return old_string, new_string
+    old = _decode_unicode_escapes(old_string)
+    if old.text.isascii() or (not old.escapes and "\\u" not in content):
+        return old_string, new_string
+    # An LF anchor matches CRLF rows, as in the exact strategy. Mixed-ending files are left alone.
+    crlf = crlf and content.count("\n") == content.count("\r\n")
+    spelling = _file_spelling(content, old.text.replace("\n", "\r\n") if crlf else old.text)
+    if spelling is None:
+        return old_string, new_string
+    escapes = _decode_unicode_escapes(spelling).escapes
+    if escapes and not spelling.isascii():
+        return old_string, new_string
+    if escapes:
+        digits = "".join(spelling[start:end].replace("\\u", "") for _, start, end in escapes)
+        upper = sum(map(str.isupper, digits)) > sum(map(str.islower, digits))
+        rewritten = _escape_non_ascii(new_string, upper)
+    else:
+        new = _decode_unicode_escapes(new_string)
+        rewritten = None if new.lone_surrogate else new.text
+    if rewritten is None or _adds_text(old_string, new_string, escaped=not escapes):
+        raise AmbiguousEscapeDriftError(
+            "Escape-drift detected: old_string matches the file only once \\uXXXX escapes and literal "
+            "characters are treated as the same text, and new_string cannot be converted to the file's spelling "
+            "with certainty (it adds non-ASCII text that old_string does not hold, has an incomplete surrogate "
+            "pair, or has a backslash directly before a non-ASCII character). "
+            "Nothing was changed. Re-read the file and resend old_string/new_string spelled as the file spells them."
+        )
+    return spelling, rewritten
+
+
 def maybe_correct_escape_drift(old_string: str, new_string: str, content: str) -> tuple[str, str, Optional[str]]:
     """Apply whichever escape-drift auto-correction (if any) is verified against the file's
     actual content and report which one fired.
 
-    Tries quote escaping, then backslash correction of the anchor only. Raises
-    ``AmbiguousEscapeDriftError`` for a verified doubled anchor whose replacement
-    contains backslashes, or a verified quote correction whose replacement escapes a
-    quote kind the anchor does not; the caller must return an error without matching.
+    Tries quote escaping, then backslash correction of the anchor only, then the spelling of
+    non-ASCII text. Raises ``AmbiguousEscapeDriftError`` for a verified doubled anchor whose
+    replacement contains backslashes, a verified quote correction whose replacement escapes a
+    quote kind the anchor does not, or a verified respelled anchor whose replacement has no
+    form in the file's spelling; the caller must return an error without matching.
 
     Returns ``(corrected_old, corrected_new, note)``: ``note`` is a human-readable description
-    of the correction that was applied, or ``None`` if neither fired. The caller attaches
+    of the correction that was applied, or ``None`` if none fired. The caller attaches
     ``note`` to the successful result (e.g. ``PatchResult.note``) so a corrected call stays
     distinguishable from one whose arguments never needed correction.
     """
@@ -146,6 +315,14 @@ def maybe_correct_escape_drift(old_string: str, new_string: str, content: str) -
         return corrected_old, corrected_new, (
             "escape-drift auto-corrected: halved doubled backslash runs in old_string "
             "before matching; new_string has no backslashes and was left unchanged."
+        )
+
+    corrected_old, corrected_new = maybe_correct_unicode_escapes(old_string, new_string, content)
+    if corrected_old != old_string:
+        return corrected_old, corrected_new, (
+            "escape-drift auto-corrected: old_string spelled non-ASCII text differently from the "
+            "file (\\uXXXX escapes vs literal characters); matched the file's spelling and wrote "
+            "new_string in that same spelling."
         )
 
     return old_string, new_string, None

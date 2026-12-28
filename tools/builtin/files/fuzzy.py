@@ -14,6 +14,8 @@ import re
 from difflib import SequenceMatcher
 from typing import Callable, Iterable, Optional
 
+from tools.builtin.files.escapes import (
+    AmbiguousEscapeDriftError, maybe_correct_escape_drift, unicode_spelling_conflict)
 from tools.builtin.files.models import _with_local_line_endings
 
 Span = tuple[int, int]
@@ -498,7 +500,6 @@ def fuzzy_find_and_replace(content: str, old_string: str, new_string: str,
             "first if unsure). Do not re-send this call unchanged.")
     # All consumers, including validation and approval previews, must use the
     # same correction policy before a fuzzy strategy can match ambiguous text.
-    from tools.builtin.files.escapes import AmbiguousEscapeDriftError, maybe_correct_escape_drift
     try:
         old_string, new_string, correction_note = maybe_correct_escape_drift(old_string, new_string, content)
     except AmbiguousEscapeDriftError as exc:
@@ -714,7 +715,14 @@ def _detect_escape_drift(content: str, matches: list[Span],
                          old_string: str, new_string: str) -> Optional[str]:
     """Error string when new_string carries tool-call escape artifacts, else None:
     ``\\'``/``\\"`` in both strings but not the matched region, doubled backslash
-    runs, or a literal ``\\n`` standing in for a real line break."""
+    runs, a literal ``\\n`` standing in for a real line break, or non-ASCII text spelled
+    as escapes where the file has literal characters (or the reverse)."""
+    if any(unicode_spelling_conflict(content[start:end], old_string, new_string) for start, end in matches):
+        return (
+            "Escape-drift detected: old_string and the matched region of the file spell the same "
+            "non-ASCII text differently (\\uXXXX escapes vs literal characters), so new_string would "
+            "be written in the wrong spelling. Re-read the file with read_file and resend "
+            "old_string/new_string spelled as the file spells them.")
     has_quote_suspects = "\\'" in new_string or '\\"' in new_string
     if not has_quote_suspects and "\\" not in old_string:
         return None
