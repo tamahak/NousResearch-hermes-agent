@@ -26,7 +26,7 @@ import math
 import re
 import time
 from dataclasses import dataclass
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Optional
 
 from agent.compaction.stubs import elide
@@ -234,12 +234,27 @@ def _mark_model_only_restatement(row: dict[str, Any]) -> None:
     mark_inflight_restatement(row)
 
 
-def _typed_user_text(content: str) -> str:
-    """A ``/skill``, bundle or auto-load turn as the user typed it (``/skill do X``); other text unchanged."""
+def _typed_user_text(content: str, *, message: Optional[Mapping[str, Any]] = None) -> str:
+    """A ``/skill``, bundle or auto-load turn as the user typed it (``/skill do X``); other text unchanged.
+
+    Also strips ``--- Context Warnings ---`` / ``--- Attached Context ---`` expansion footers while
+    preserving trailing ``@image:`` refs and any follow-up turns folded into a merged user row.
+    """
+    from agent.context_references import strip_context_footers
     from agent.skill_commands import skills_loaded_by_scaffold
     from session_rules.turns import describe_skill_invocation
+    from session_rules.user_provenance import merged_text_constituents
 
-    return (describe_skill_invocation(content, separator=" ") or "") if skills_loaded_by_scaffold(content) else content
+    def _clean_part(part: str) -> str:
+        typed = (describe_skill_invocation(part, separator=" ") or "") if skills_loaded_by_scaffold(part) else part
+        stripped = strip_context_footers(typed)
+        return stripped if stripped.strip() else typed
+
+    parts = merged_text_constituents(message, content) if message is not None else None
+    if parts is not None:
+        cleaned = [_clean_part(p) for p in parts]
+        return "\n\n".join(c for c in cleaned if c.strip())
+    return _clean_part(content)
 
 
 @dataclass
@@ -378,7 +393,7 @@ class HandoffAndInflightMixin:
             # display_kind notices are operational traffic, not user intent.
             if msg.get("role") != "user" or cls._is_synthetic_compression_user_turn(msg) or msg.get("display_kind"):
                 continue
-            text = _redact_compaction_text(_typed_user_text(_turns.extract_human_user_text(msg)).strip())
+            text = _redact_compaction_text(_typed_user_text(_turns.extract_human_user_text(msg), message=msg).strip())
             if not text:
                 continue
             text = " ".join(text.split())
@@ -407,7 +422,7 @@ class HandoffAndInflightMixin:
             if msg.get("role") != "user" or not _is_real_user_message(msg):
                 continue
             human_text = _turns.user_row_provenance(msg, for_task=True).human_text
-            text = _redact_compaction_text(_typed_user_text(human_text).strip())
+            text = _redact_compaction_text(_typed_user_text(human_text, message=msg).strip())
             if not text:
                 continue
             if len(text) > _ACTIVE_TASK_MAX_CHARS:

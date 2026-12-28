@@ -885,7 +885,7 @@ class SummaryGenerationMixin:
             synthetic_user = source is not None and source.is_synthetic
             content = msg.get("content")
             if source is not None and not synthetic_user:
-                content = _voice_transcripts.user_row_content(msg, _typed_user_text(source.human_text))
+                content = _voice_transcripts.user_row_content(msg, _typed_user_text(source.human_text, message=msg))
             # Keep results as internal evidence, but do not recursively embed old summaries.
             text = "" if source and source.is_summary else _compact_fallback_turn(content)
             _collect_path_mentions(text, relevant_files)
@@ -1141,7 +1141,7 @@ Summary generation was unavailable, so this is a best-effort deterministic fallb
             # The summary input's own test: notices, background results, nudges and snapshots are not the user.
             if not (self._is_real_user_turn(message) and not is_user_role_scaffolding(message)):
                 continue
-            typed = typed_ask_text(message) or _typed_user_text(_turns._content_text_for_contains(message.get("content")))
+            typed = typed_ask_text(message) or _typed_user_text(_turns._content_text_for_contains(message.get("content")), message=message)
             if typed.strip():
                 return _redact_compaction_text(typed.strip())[:_LANGUAGE_REFERENCE_CHARS]
         return ""

@@ -154,7 +154,7 @@ def _build_verbatim_user_section(turns: list[Message], *, opening_only: bool = F
         verdict = _turns.user_row_provenance(row)
         if verdict.is_synthetic:
             continue
-        content = _typed_user_text(verdict.human_text)
+        content = _typed_user_text(verdict.human_text, message=row)
         if not verdict.explicit_user and _synthetic_user_row(content):
             continue
         remaining = budget - used
@@ -212,7 +212,7 @@ Spend up to ~{{log_budget}} tokens of the total here — this section is the det
 
 def _build_anchor_index(turns: list[Message]) -> str:
     """Regex-harvest exact identifiers from the compacted region (LLM-free); per-category caps, most-frequent first."""
-    contents = (_typed_user_text(m["content"]) if m.get("role") == "user" and isinstance(m.get("content"), str) else m.get("content") for m in turns)
+    contents = (_typed_user_text(m["content"], message=m) if m.get("role") == "user" and isinstance(m.get("content"), str) else m.get("content") for m in turns)
     text = "\n".join(c for c in contents if isinstance(c, str) and c)
     return build_anchor_index(text)
 
