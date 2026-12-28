@@ -504,14 +504,13 @@ def _refresh_home_layer(layer: _HomeLayer, home: Path | None, key: str, *, force
     # A safe worker loads no ``$HERMES_HOME`` provider plugins.
     if home is None or safe_worker_enabled():
         return False
-    config_stamp = _config_stamp(home) if layer.gates is not None else None
     if not (
         force
-        or config_stamp != layer.config_stamp
         or layer.stamp_checked_at is None
         or now - layer.stamp_checked_at >= _PLUGIN_DIR_STAMP_TTL_SECONDS
     ):
         return False
+    config_stamp = _config_stamp(home) if layer.gates is not None else None
     stamps = _plugin_dir_stamps(home)
     layer.config_stamp = config_stamp
     if rescan or stamps != layer.stamps or _plugin_lists_changed(layer):
