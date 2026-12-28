@@ -1,4 +1,4 @@
-"""Warn when an in-session model switch will trigger preflight compression on the next turn."""
+"""Warn when an in-session model switch may trigger preflight compression on the next turn."""
 
 from __future__ import annotations
 
@@ -31,9 +31,8 @@ def _estimate_tokens(agent: Any, messages: Optional[list[dict]]) -> Optional[int
         return None
 
     if messages is not None:
-        protect = (
-            int(getattr(cc, "protect_first_n", 3)) + int(getattr(cc, "protect_last_n", 20)) + 1)
-        if len(messages) <= protect:
+        # Retention limits don't bound request size: a single tool result can fill the window.
+        if len(messages) < 2:
             return None
         try:
             from agent.model_metadata import estimate_request_tokens_rough
@@ -112,7 +111,7 @@ def merge_preflight_compression_warning(
         f"Session is ~{estimate:,} tokens; "
         f"{result.new_model} allows {new_ctx:,} "
         f"(auto-compress at ~{new_threshold:,}). "
-        f"Your next message will run preflight compression before the model replies.")
+        "Your next message may trigger preflight compression.")
     _append_warning(result, "".join(parts))
 
 
