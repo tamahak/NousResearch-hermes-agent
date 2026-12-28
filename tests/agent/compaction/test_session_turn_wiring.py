@@ -356,3 +356,156 @@ def test_package_import_and_session_never_load_heavy_engines():
     )
     proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
     assert proc.returncode == 0, proc.stderr
+
+
+# -- #176904 regressions: stale overflow clamps & deferred context-length lookup ---------------
+
+
+class _UpdatingTailEngine(TailEngine):
+    """Plugin ContextEngine that honors update_model without knowing about _compaction_session."""
+
+    def update_model(
+        self, model: str, context_length: int, base_url: str = "", api_key: Any = "",
+        provider: str = "", api_mode: str = "", max_tokens: int | None = None,
+    ) -> None:
+        self.context_length = context_length
+        self.threshold_tokens = int(context_length * 0.5)
+
+
+class _IgnoringTailEngine(TailEngine):
+    """Plugin ContextEngine that ignores update_model and keeps its initial window."""
+
+    def update_model(self, *args: Any, **kwargs: Any) -> None:
+        pass
+
+
+class _OverflowAgent:
+    """Minimal agent host for driving ``turn_overflow._adopt_provider_context_limit``."""
+
+    def __init__(self, engine: Any) -> None:
+        self.context_compressor = engine
+        self.model = "test-model"
+        self.base_url = "https://example.invalid/v1"
+        self.api_key = ""
+        self.provider = "openrouter"
+        self.api_mode = "chat_completions"
+        self.log_prefix = ""
+
+    def _buffer_vprint(self, _message: str) -> None:
+        pass
+
+
+class _OverflowState:
+    def __init__(self, agent: _OverflowAgent, approx_tokens: int = 180_000) -> None:
+        self.agent = agent
+        self.approx_tokens = approx_tokens
+
+
+def test_adopt_provider_context_limit_does_not_leak_stale_clamp():
+    """An overflow clamp must not survive a model restore or an ignored update_model (#176904)."""
+    from agent.turn_overflow import _adopt_provider_context_limit
+
+    stated_96k = "This model's maximum context length is 96000 tokens."
+
+    # 1. Default ContextCompressor: adopt 96k -> restore 200k (no session read) -> unstated overflow.
+    comp = _compressor(200_000)
+    st_default = _OverflowState(_OverflowAgent(comp))
+    assert _adopt_provider_context_limit(st_default, stated_96k, 200_000) == 96_000
+    assert comp.context_length == 96_000
+    comp.update_model(model="test-model", context_length=200_000)
+    assert comp._compaction_session is not None
+    assert comp._compaction_session.policy.context_length == 200_000
+    assert _adopt_provider_context_limit(st_default, "prompt is too long", 200_000) is None
+    assert comp.context_length == 200_000
+
+    # 2. Plugin engine honoring update_model: adopt 96k -> switch back 200k (no read) -> unstated overflow.
+    honoring = _UpdatingTailEngine(200_000, 100_000)
+    st_honoring = _OverflowState(_OverflowAgent(honoring))
+    assert _adopt_provider_context_limit(st_honoring, stated_96k, 200_000) == 96_000
+    assert honoring.context_length == 96_000
+    honoring.update_model(model="test-model", context_length=200_000)
+    assert _adopt_provider_context_limit(st_honoring, "prompt is too long", 200_000) is None
+    assert honoring.context_length == 200_000
+
+    # 3. Plugin engine ignoring update_model: adopt 96k (stays 200k) -> unstated overflow.
+    ignoring = _IgnoringTailEngine(200_000, 100_000)
+    st_ignoring = _OverflowState(_OverflowAgent(ignoring))
+    assert _adopt_provider_context_limit(st_ignoring, stated_96k, 200_000) == 96_000
+    assert ignoring.context_length == 200_000
+    assert _adopt_provider_context_limit(st_ignoring, "prompt is too long", 200_000) is None
+    assert ignoring.context_length == 200_000
+
+
+def test_model_switch_unstated_overflow_does_not_poison_new_model_cache(tmp_path, monkeypatch):
+    """Model A's 96k clamp must not leak into Model B's disk cache on an unstated overflow (#176904)."""
+    from agent.model_metadata import get_cached_context_length
+    from agent.turn_overflow import _adopt_provider_context_limit
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    model_a, model_b = "model-a-cache-test", "model-b-cache-test"
+    base_url = "https://example.invalid/v1"
+
+    for engine in (_compressor(200_000), _UpdatingTailEngine(200_000, 100_000)):
+        cache_dir = tmp_path / type(engine).__name__
+        monkeypatch.setenv("HERMES_HOME", str(cache_dir))
+
+        agent = _OverflowAgent(engine)
+        agent.model = model_a
+        agent.base_url = base_url
+        state = _OverflowState(agent)
+
+        assert _adopt_provider_context_limit(
+            state, "This model's maximum context length is 96000 tokens.", 200_000
+        ) == 96_000
+        assert get_cached_context_length(model_a, base_url) == 96_000
+        assert get_cached_context_length(model_b, base_url) is None
+
+        # Switch to uncached Model B at 200k without reading compaction_session in between.
+        agent.model = model_b
+        engine.update_model(model=model_b, context_length=200_000, base_url=base_url)
+
+        adopted = _adopt_provider_context_limit(state, "prompt is too long", 200_000)
+        assert (adopted, engine.context_length, get_cached_context_length(model_b, base_url)) == (
+            None, 200_000, None,
+        )
+
+        # A subsequent explicit 144k error populates Model B's disk cache cleanly.
+        adopted_explicit = _adopt_provider_context_limit(
+            state, "This model's maximum context length is 144000 tokens.", 200_000
+        )
+        assert adopted_explicit == 144_000
+        assert engine.context_length == 144_000
+        assert get_cached_context_length(model_b, base_url) == 144_000
+
+
+def test_guard_checks_preserve_deferred_context_length_lookup(monkeypatch):
+    """evaluate_guard and _automatic_compression_blocked_locally must not resolve context_length (#176904)."""
+    import agent.context_compressor as cc_mod
+
+    calls = 0
+    real_lookup = cc_mod.get_model_context_length
+
+    def counting_lookup(*args: Any, **kwargs: Any) -> int:
+        nonlocal calls
+        calls += 1
+        return real_lookup(*args, **kwargs)
+
+    monkeypatch.setattr(cc_mod, "get_model_context_length", counting_lookup)
+
+    comp = ContextCompressor(model="test-model", quiet_mode=True)
+    assert calls == 0
+    assert comp._resolved_context_length is None
+
+    assert comp.evaluate_guard().allow is True
+    assert comp._automatic_compression_blocked_locally() is False
+    assert calls == 0
+    assert comp._resolved_context_length is None
+
+    now = time.monotonic()
+    comp._summary_failure_cooldown_until = now + 120.0
+    blocked = comp.evaluate_guard(trigger=Trigger.PRE_API, now_monotonic=now, now_wall=time.time())
+    assert blocked.allow is False and blocked.reason is not None and blocked.reason.startswith("cooldown:")
+    assert comp.evaluate_guard(trigger=Trigger.OVERFLOW, now_monotonic=now, now_wall=time.time()).allow is True
+    assert comp._automatic_compression_blocked_locally() is True
+    assert calls == 0
+    assert comp._resolved_context_length is None
