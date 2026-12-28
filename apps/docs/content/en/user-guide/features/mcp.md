@@ -143,7 +143,7 @@ you want to opt into.
 
 ### Runtime `${ENV_VAR}` substitution
 
-Inside a server's `command`, `args`, `url` and `headers`, `${VAR}`
+Inside a server's `command`, `args`, `env`, `url` and `headers`, `${VAR}`
 placeholders are resolved at server-connect time from environment variables
 (which include everything in `~/.hermes/.env`). Use this to keep a secret out
 of `config.yaml`, or to reference a value configured elsewhere, e.g.
@@ -236,7 +236,7 @@ mcp_servers:
     command: "npx"
     args: ["-y", "@modelcontextprotocol/server-github"]
     env:
-      GITHUB_PERSONAL_ACCESS_TOKEN: "***"
+      GITHUB_PERSONAL_ACCESS_TOKEN: "${GITHUB_PERSONAL_ACCESS_TOKEN}"
 ```
 
 Use stdio servers when:
@@ -569,7 +569,7 @@ mcp_servers:
     command: "npx"
     args: ["-y", "@modelcontextprotocol/server-github"]
     env:
-      GITHUB_PERSONAL_ACCESS_TOKEN: "***"
+      GITHUB_PERSONAL_ACCESS_TOKEN: "${GITHUB_PERSONAL_ACCESS_TOKEN}"
     tools:
       include: [create_issue, list_issues]
 ```
@@ -649,7 +649,7 @@ mcp_servers:
     command: "npx"
     args: ["-y", "@modelcontextprotocol/server-github"]
     env:
-      GITHUB_PERSONAL_ACCESS_TOKEN: "***"
+      GITHUB_PERSONAL_ACCESS_TOKEN: "${GITHUB_PERSONAL_ACCESS_TOKEN}"
     tools:
       include: [create_issue, list_issues, search_code]
       prompts: false
@@ -779,7 +779,7 @@ mcp_servers:
     command: "npx"
     args: ["-y", "@modelcontextprotocol/server-github"]
     env:
-      GITHUB_PERSONAL_ACCESS_TOKEN: "***"
+      GITHUB_PERSONAL_ACCESS_TOKEN: "${GITHUB_PERSONAL_ACCESS_TOKEN}"
     tools:
       include: [list_issues, create_issue, update_issue]
       prompts: false
