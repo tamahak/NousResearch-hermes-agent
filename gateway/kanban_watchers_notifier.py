@@ -721,20 +721,41 @@ class _KanbanNotification:
             raise RuntimeError(f"adapter send() reported failure: {getattr(_send_res, 'error', None) or 'unknown error'}")
         logger.debug("kanban notifier: delivered %s event for %s to %s/%s on board %s",
                      ev.kind, self.task_id, self.platform_str, sub["chat_id"], self.board_slug)
-        # Upload artifact paths from the handoff payload / legacy result as
-        # native files. Both handoff kinds stage files for exactly this: a
-        # review-bound card's files exist precisely so the human sees them at
-        # handoff time. Retry exposure matches ``completed`` (the sub cursor is
-        # rewound only when a send failed).
+        # Upload artifact paths from the handoff payload / legacy result as native files. Both handoff
+        # kinds stage files for exactly this: a review-bound card's files exist precisely so the human
+        # sees them at handoff time.
         if ev.kind in ("completed", "review_requested"):
             try:
-                await self.runner._deliver_kanban_artifacts(
-                    adapter=adapter, chat_id=sub["chat_id"], metadata=metadata,
-                    event_payload=getattr(ev, "payload", None), task=self.task,
-                )
+                await self._send_artifacts(ev, metadata)
             except Exception as art_exc:
                 logger.debug("kanban notifier: artifact delivery for %s failed: %s", self.task_id, art_exc)
         return True
+
+    async def _send_artifacts(self, ev: Any, metadata: dict) -> None:
+        """Upload the handoff's files, then name the ones that did not arrive in ONE follow-up message.
+
+        The text already landed, so nothing here rewinds the claim: a retry would repeat the text and
+        every file that did arrive. The task's event keeps the paths for a resend.
+        """
+        from gateway.warning_notifications import present_notification
+        chat_id = self.sub["chat_id"]
+        refused, unconfirmed = await self.runner._deliver_kanban_artifacts(
+            adapter=self.adapter, chat_id=chat_id, metadata=metadata,
+            event_payload=getattr(ev, "payload", None), task=self.task,
+        )
+        lines = [t(f"gateway.kanban.ping.{key}", head=self.head, files=", ".join(names)[:300])
+                 for key, names in (("artifact_failed", refused), ("artifact_unconfirmed", unconfirmed)) if names]
+        if not lines:
+            return
+        result = None
+
+        async def send_notice():
+            nonlocal result
+            result = await self.adapter.send(chat_id, "\n".join(lines), metadata=metadata)
+        await present_notification(send_notice, platform=self.platform_str)
+        if getattr(result, "success", True) is False:
+            logger.warning("kanban notifier: missing-file notice for %s was refused: %s",
+                           self.task_id, getattr(result, "error", None))
 
     async def _send_pings(self) -> bool:
         """Send every text ping; False when a send failed (claim already rewound/dropped)."""
