@@ -101,6 +101,7 @@ export function ModelSelect({
         aria-label={ariaLabel}
         className={cn(CONTROL_TEXT, 'font-mono')}
         containerClassName={className}
+        data-custom-model-input=""
         onBlur={remember}
         onChange={event => onValueChange(event.target.value)}
         onKeyDown={event => {
@@ -109,6 +110,12 @@ export function ModelSelect({
             setTyping(false)
           } else if (event.key === 'Escape') {
             setTyping(false)
+          }
+        }}
+        onKeyPress={event => {
+          // The Enter that chose "Custom model…" finishes in this input; it must not submit a surrounding form.
+          if (event.key === 'Enter') {
+            event.preventDefault()
           }
         }}
         placeholder={m.customModelPlaceholder}

@@ -22,6 +22,7 @@ import { offeredEfforts } from '@/lib/reasoning-effort'
 import { displayProviders, useOwnerCatalog } from '../delegation-model-provider-field'
 import { ModelSelect } from '../model-select'
 
+import { RouteFallbacks } from './route-fallbacks'
 import {
   draftFromRoute,
   emptyRouteDraft,
@@ -141,7 +142,16 @@ export function ModelRouteDialog({ route, taken, scope, routeKeys, onClose, onSa
 
   return (
     <Dialog onOpenChange={open => !open && !busy && onClose()} open>
-      <DialogContent className="max-w-lg" data-slot="delegation-route-dialog">
+      <DialogContent
+        className="max-w-lg"
+        data-slot="delegation-route-dialog"
+        onEscapeKeyDown={event => {
+          // Escape in a "Custom model…" input only leaves that input; the dialog and its draft stay.
+          if (event.target instanceof Element && event.target.closest('[data-custom-model-input]')) {
+            event.preventDefault()
+          }
+        }}
+      >
         <DialogHeader>
           <DialogTitle>{route ? r.dialogEdit : r.dialogNew}</DialogTitle>
           <DialogDescription>{r.dialogDesc}</DialogDescription>
@@ -266,6 +276,13 @@ export function ModelRouteDialog({ route, taken, scope, routeKeys, onClose, onSa
               onChange: on => setDraft(current => ({ ...current, daybreak: on }))
             }}
             onChooseModel={chooseModel}
+          />
+
+          <RouteFallbacks
+            error={submitted && errors.fallbacks ? r.errors[errors.fallbacks] : null}
+            onChange={patch => setDraft(current => ({ ...current, ...patch }))}
+            scope={scope}
+            value={draft.fallbacks ?? route?.fallback_providers}
           />
 
           <DialogFooter>
